@@ -13,8 +13,19 @@ from typing import Any, Dict, List, Optional
 
 @dataclass(frozen=True)
 class SidesConfig:
-    allow_long: bool
-    allow_short: bool
+    mode: str  # "both" | "single" | "long_only" | "short_only"
+
+    @property
+    def allows_long(self) -> bool:
+        return self.mode in ("both", "single", "long_only")
+
+    @property
+    def allows_short(self) -> bool:
+        return self.mode in ("both", "single", "short_only")
+
+    @property
+    def allows_simultaneous_hedge(self) -> bool:
+        return self.mode == "both"
 
 
 @dataclass(frozen=True)
@@ -106,8 +117,7 @@ class StrategyPassport:
             strategy_id=str(raw["strategy_id"]),
             description=str(raw["description"]),
             sides=SidesConfig(
-                allow_long=bool(sides_r["allow_long"]),
-                allow_short=bool(sides_r["allow_short"]),
+                mode=str(sides_r["mode"]).lower().strip(),
             ),
             windows_ms=WindowsMsConfig(
                 baseline_window_ms=int(win_r["baseline_window_ms"]),
@@ -178,6 +188,8 @@ class StrategyPassport:
         return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
     def validate(self) -> None:
+        if self.sides.mode not in ("both", "single", "long_only", "short_only"):
+            raise ValueError(f"Unsupported sides.mode: {self.sides.mode}")
         if self.execution.entry_order_type not in ("POST_ONLY_LIMIT", "LIMIT_IOC"):
             raise ValueError(f"Unsupported entry_order_type: {self.execution.entry_order_type}")
         if self.exit.tp_anchor_mode not in ("MIN_SPOT_VWAP", "VWAP", "SPOT"):

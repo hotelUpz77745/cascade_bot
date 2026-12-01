@@ -118,6 +118,7 @@ TG_ENABLED: bool = bool(TELEGRAM_CFG["enabled"])
 TG_ALLOWED_USERS: List[int] = [int(uid) for uid in TELEGRAM_CFG["allowed_users"]]
 ANALYTICS_CFG: Dict[str, Any] = APP_CFG["analytics"]
 DISCOVERY_CFG: Dict[str, Any] = APP_CFG["discovery"]
+DELISTING_CFG: Dict[str, Any] = APP_CFG["delisting_detector"]
 ACTIVE_STRATEGIES_CFG: Dict[str, Any] = APP_CFG["active_strategies"]
 
 

@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from typing import List, Literal, Optional, Tuple
 
 SideType = Literal["LONG", "SHORT"]
+SideModeType = Literal["both", "single", "long_only", "short_only"]
 OrderType = Literal["POST_ONLY_LIMIT", "LIMIT_IOC", "MARKET"]
 PriceLevel = Tuple[float, float]
+PositionKey = Tuple[str, SideType]
 
 
 @dataclass(frozen=True)
