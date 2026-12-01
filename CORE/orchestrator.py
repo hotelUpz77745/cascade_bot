@@ -99,11 +99,7 @@ class BotOrchestrator:
         self.runtime_store = RuntimeStateStore(self.runtime_dir)
         self.public_client = BinancePublicClient(self.binance_cfg)
         self.discovery = BinanceUniverseDiscovery(
-            public_client=self.public_client,
-            discovery_cfg=self.discovery_cfg,
-            binance_cfg=self.binance_cfg,
-            cache_dir=self.cache_dir,
-            state_root=self.state_root,
+            self.public_client, self.discovery_cfg, self.binance_cfg, self.cache_dir, self.state_root
         )
         self.cms_client = BinanceCmsNewsClient(self.delisting_cfg.cms_base_url)
         self.delisting_detector = CascadeDelistingDetector(
@@ -114,21 +110,15 @@ class BotOrchestrator:
         )
         self.rest_client: Optional[BinanceFuturesRestClient] = (
             BinanceFuturesRestClient(self.binance_cfg, api_key=api_key, api_secret=api_secret)
-            if self.mode == "PROD"
-            else None
+            if self.mode == "PROD" else None
         )
 
         tg_enabled = bool(self.tg_cfg["enabled"])
         allowed_users = [int(u) for u in self.tg_cfg["allowed_users"]]
         alert_chats: List[Any] = [tg_chat_override] if tg_chat_override else list(allowed_users)
         self.tg_adapter: Optional[TelegramAdapter] = (
-            TelegramAdapter(
-                token=tg_token,
-                chat_ids=alert_chats,
-                http_timeout_sec=float(self.tg_cfg["http_timeout_sec"]),
-            )
-            if tg_enabled and tg_token
-            else None
+            TelegramAdapter(tg_token, alert_chats, float(self.tg_cfg["http_timeout_sec"]))
+            if tg_enabled and tg_token else None
         )
         self.tg_receiver: Optional[CascadeTelegramReceiver] = (
             CascadeTelegramReceiver(
@@ -140,8 +130,7 @@ class BotOrchestrator:
                 polling_timeout_sec=float(self.tg_cfg["polling_timeout_sec"]),
                 conflict_retry_sec=float(self.tg_cfg["conflict_retry_sec"]),
             )
-            if tg_enabled and tg_token
-            else None
+            if tg_enabled and tg_token else None
         )
 
         self.symbols: List[str] = []
@@ -477,9 +466,7 @@ class BotOrchestrator:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.game_loop_interval_sec)
 
     async def _discover_for_slots(
-        self,
-        *,
-        force_refresh: bool = False,
+        self, *, force_refresh: bool = False
     ) -> Tuple[List[str], Dict[str, List[str]], Dict[str, SymbolSpec]]:
         """Discovers symbol lists for each enabled slot based on its explicit symbols_source."""
         cached_by_source: Dict[str, List[str]] = {}
@@ -492,18 +479,14 @@ class BotOrchestrator:
             src = slot.slot_cfg.symbols_source
             if src == "explicit":
                 syms, specs = await self.discovery.discover(
-                    source="explicit",
-                    explicit_symbols=slot.slot_cfg.explicit_symbols,
-                    exclude_extra=self.delisted_blacklist,
-                    force_refresh=force_refresh,
+                    source="explicit", explicit_symbols=slot.slot_cfg.explicit_symbols,
+                    exclude_extra=self.delisted_blacklist, force_refresh=force_refresh,
                 )
                 merged_specs.update(specs)
             else:
                 if src not in cached_by_source:
                     syms, specs = await self.discovery.discover(
-                        source=src,
-                        exclude_extra=self.delisted_blacklist,
-                        force_refresh=force_refresh,
+                        source=src, exclude_extra=self.delisted_blacklist, force_refresh=force_refresh
                     )
                     cached_by_source[src] = syms
                     merged_specs.update(specs)
