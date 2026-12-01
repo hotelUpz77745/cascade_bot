@@ -77,13 +77,13 @@
 
 | Этап | Опорная точка (Milestone) | Ключевые модули | Критерий готовности (DoD) | Статус |
 |---|---|---|---|---|
-| **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.env.example`, `.gitignore`, `CFG/app.json`, `CFG/strategies/cascade_climax_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init | `IN_PROGRESS` |
-| **M2** | Сетевой слой Binance (REST + 3 WS стрима + Discovery) | `API/BINANCE/{validator,public,discovery,rest_client,ws_depth_stream,ws_flow_stream,ws_spot_oracle}.py` | Пересечение `Futures ∩ Spot`, кэш спецификаций, чанкованные WS с автореконнектом | `PENDING` |
-| **M3** | Математическое ядро и 2-фазный детектор климакса | `CORE/{models,config_models}.py`, `CORE/MATH/orderbook_math.py`, `CORE/SIGNAL/{market_state,climax_detector}.py` | Numba `@njit` VWAP/OBI/Hunter, O(1) deque-окна, 2-фазный детектор + анти-скам фильтр спота | `PENDING` |
-| **M4** | Исполнение (Paper + Prod-ready), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Честный Post-Only trade-through, L2 VWAP fill, изолированная ликвидация, BE + Hunter + TTL | `PENDING` |
-| **M5** | Аналитика, CascadeRecorder, Telegram и Оркестратор | `ANALYTICS/{equity_trajectory,live_analytics,cascade_recorder,plotter}.py`, `TG/*`, `CORE/orchestrator.py`, `main.py` | JSON/CSV/TXT/PNG графики, форвард-рекордер `+5s/+15s/+60s/+180s`, aiogram 3 панель + Heartbeat | `PENDING` |
-| **M6** | Покрытие тестами и аудит Протокола Самсонова | `tests/test_*.py` (8 тестовых модулей) | 100% PASS `unittest discover`, автопроверка <=600 строк, шапок и 0 инлайн-импортов | `PENDING` |
-| **M7** | Полевой прогон в Токио (Paper + Recorder 5–7 дней) | Live VPS Токио | Анализ `cascade_events_*.csv` и `trades_ledger_*.csv`, калибровка порогов перед `PROD` | `NEXT_PHASE` |
+| **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.env.example`, `.gitignore`, `CFG/app.json`, `CFG/strategies/cascade_climax_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init | `DONE` |
+| **M2** | Сетевой слой Binance (REST + 3 WS стрима + Discovery) | `API/BINANCE/{validator,public,discovery,rest_client,ws_depth_stream,ws_flow_stream,ws_spot_oracle}.py` | Пересечение `Futures ∩ Spot`, кэш спецификаций, чанкованные WS с автореконнектом | `DONE` |
+| **M3** | Математическое ядро и 2-фазный детектор климакса | `CORE/{models,config_models}.py`, `CORE/MATH/orderbook_math.py`, `CORE/SIGNAL/{market_state,climax_detector}.py` | Numba `@njit` VWAP/OBI/Hunter, O(1) deque-окна, 2-фазный детектор + анти-скам фильтр спота | `DONE` |
+| **M4** | Исполнение (Paper + Prod-ready), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Честный Post-Only trade-through, L2 VWAP fill, изолированная ликвидация, BE + Hunter + TTL | `DONE` |
+| **M5** | Аналитика, CascadeRecorder, Telegram и Оркестратор | `ANALYTICS/{equity_trajectory,live_analytics,cascade_recorder,plotter}.py`, `TG/*`, `CORE/orchestrator.py`, `main.py` | JSON/CSV/TXT/PNG графики, форвард-рекордер `+5s/+15s/+60s/+180s`, aiogram 3 панель + Heartbeat | `DONE` |
+| **M6** | Покрытие тестами и аудит Протокола Самсонова | `tests/test_*.py` (8 тестовых модулей, 26 тестов) | 100% PASS `unittest discover` (`26/26 OK`), автопроверка <=600 строк, шапок и 0 инлайн-импортов | `DONE` |
+| **M7** | Полевой прогон в Токио (Paper + Recorder 5–7 дней) | Live VPS Токио | Анализ `cascade_events_*.csv` и `trades_ledger_*.csv`, калибровка порогов перед `PROD` | `READY_FOR_VPS` |
 
 ---
 
