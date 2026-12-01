@@ -56,15 +56,28 @@
 ### ADR-003: Обязательность `!forceOrder@arr` (`min_liq_usd = 5000.0`)
 - По решению Тим Лида («надёжнее и безопасней») в обоих паспортах зафиксирован порог `min_liq_usd: 5000.0`, гарантирующий подтверждение реальных принудительных ликвидаций биржи, а не обычных маркет-продаж кита на новостях.
 
+### ADR-004: Изоляция Paper и Prod (`ExecutionBroker` ABC)
+- **Решение (по образцу `MarioBot` / `MarioPaper` и `HRON_3`):** Единый абстрактный контракт `CORE/EXECUTION/base_broker.py` с ключами `(symbol, side)`:
+  - `PaperExecutionBroker` (`mode = "PAPER"`): виртуальный баланс, честный L2 VWAP / strict trade-through налив, изолированная маржа с ликвидацией, атомарный `RuntimeStateStore` (`CFG/runtime/<slot_id>/<sym>.json` с блоками `LONG`/`SHORT`).
+  - `ProdExecutionBroker` (`mode = "PROD"`): подключает `API/BINANCE/rest_client.py` (HMAC-SHA256, `HEDGE` `dualSidePosition=true`, `ISOLATED` margin, `leverage`, `POST_ONLY`/`LIMIT_IOC`/`MARKET`, предохранитель `dry_run: true`).
+  - Переход на прод сводится к переключению `app.mode = "PROD"`, `binance.dry_run = false` и заполнению ключей в `.env`.
+
+### ADR-005: Единая конфигурационная фабрика (`CFG/`)
+- По образцу `HRON_3/cron3` и `MarioPaper`:
+  - `CFG/app.json` — системные настройки (`PAPER`/`PROD`, логирование, Telegram, Discovery, Anti-Delisting, Binance URLs/таймауты, A/B-слоты стратегий).
+  - `CFG/strategies/cascade_climax_ioc_v1.json` (активный по умолчанию) и `CFG/strategies/cascade_climax_maker_v1.json` (резервный A/B-слот) — паспорта стратегий (окна в `_ms`, пороги в `_ratio`/`_rate`).
+  - `CFG/top100_symbols.json` — статический пресет топ-100 альтов; `CACHE/filtered_symbols_cache.json` — персистентный кэш фильтра ≥ \$20M.
+  - `CFG/runtime/<slot_id>/` — пер-символьный атомарный JSON-рантайм для 100% выживания при рестартах.
+
 ### ADR-006: Биржевой и концептуальный HEDGE-режим + 4 режима сторон
 - Биржевой REST-клиент (`API/BINANCE/rest_client.py`) априори работает строго в **HEDGE Mode** (`dualSidePosition=true`, явный `positionSide="LONG"|"SHORT"`, без запрещённого `-1106` `reduceOnly`).
-- Внутренний учёт позиций, ордеров и `RuntimeStateStore` (блоки `"LONG"` и `"SHORT"` в каждом `CFG/runtime/<slot>/<sym>.json`) ведётся по ключу `(symbol, side)`.
+- Внутренний учёт позиций, ордеров и `RuntimeStateStore` ведётся по ключу `(symbol, side)`.
 - Паспорт стратегии поддерживает переключатель `sides.mode`: `single` (по умолчанию: разрешены обе стороны, но одновременно по монете не более 1 ноги), `both` (одновременный хедж `LONG + SHORT` по одной монете), `long_only`, `short_only`.
 
-### ADR-007: Режимы вселенной монет (`volume_filter` >= \$20M vs `static_list` Топ-100) и защита активных сделок
+### ADR-007: Режимы вселенной монет (`volume_filter` ≥ \$20M vs `static_list` Топ-100) и защита активных сделок
 - Поддержаны два режима `discovery.mode`:
   1. `volume_filter` (по умолчанию): пересечение `Futures ∩ Spot` с фильтром `min_daily_volume_usdt: 20_000_000` (как в Хроне) и персистентным кэшем `CACHE/filtered_symbols_cache.json` (`universe_cache_ttl_sec`: 1–7 суток, стартово 3 суток = `259200.0`).
-  2. `static_list`: статический пресет [CFG/top100_symbols.json](CFG/top100_symbols.json) (первая сотня альтов Binance).
+  2. `static_list`: статический пресет `CFG/top100_symbols.json` (первая сотня альтов Binance).
 - **Инвариант Active-Trade Protection:** При истечении и пересборке кэша монета с открытой позицией или отложенным ордером **гарантированно остаётся в мониторинге WS-стримов и `ExitEngine`** до полного штатного закрытия (новые входы по выпавшей монете при этом запрещены).
 
 ### ADR-008: Двуконтурная система антиделистинга (порт из `HRON_3` / `MarioBot`)
@@ -72,52 +85,38 @@
 - **Контур 2 (`API/BINANCE/cms_client.py`):** асинхронный парсинг каталога `161` Binance CMS → немедленная Фаза 2 (`NEWS_DELIST`).
 - Фаза 2 (`emergency_delist_symbol`) отменяет ордера, закрывает обе стороны `LONG`/`SHORT`, добавляет монету в чёрный список, удаляет её из `CACHE/filtered_symbols_cache.json` и шлёт алерт в Telegram.
 
-### ADR-004: Изоляция Paper и Prod (`ExecutionBroker` ABC)
-- **Решение (по образцу `MarioBot` / `MarioPaper` и `HRON_3`):** Единый абстрактный контракт `CORE/EXECUTION/base_broker.py`:
-  - `PaperExecutionBroker` (`mode = "PAPER"`): виртуальный баланс, честный L2/trade-through налив, изолированная маржа, атомарный `RuntimeStateStore` (`CFG/runtime/<slot_id>/<sym>.json`).
-  - `ProdExecutionBroker` (`mode = "PROD"`): подключает `API/BINANCE/rest_client.py` (HMAC-SHA256, `ISOLATED` margin, `leverage`, `POST_ONLY`/`LIMIT_IOC`/`MARKET`, флаг безопасности `dry_run: true` по умолчанию).
-  - Переход на прод сводится к переключению `app.mode = "PROD"`, `binance_futures.dry_run = false` и заполнению ключей в `.env`.
-
-### ADR-005: Единая конфигурационная фабрика (`CFG/`)
-- По образцу `HRON_3/cron3` и `MarioPaper`:
-  - `CFG/app.json` — системные настройки (режим `PAPER`/`PROD`, логирование, Telegram, Watchdog, Discovery, Binance URLs/таймауты, активные стратегии и их капитал/сайзинг).
-  - `CFG/strategies/cascade_climax_v1.json` — паспорт стратегии (окна детектора в `_ms`, пороги в `_ratio`, фильтры Spot-оракула, параметры выхода и `OrderbookHunter`).
-  - `CFG/runtime/<slot_id>/` — пер-символьный атомарный JSON-рантайм для 100% выживания при рестартах.
-
 ---
 
-## 4. Опорные точки разработки (Implementation Roadmap & Milestones)
+## 4. Опорные точки разработки (Implementation Roadmap & Progress Log)
 
 | Этап | Опорная точка (Milestone) | Ключевые модули | Критерий готовности (DoD) | Статус |
 |---|---|---|---|---|
-| **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.gitignore`, `CFG/app.json`, `CFG/strategies/cascade_climax_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init | `DONE` |
-| **M2** | Сетевой слой Binance (REST + 3 WS стрима + Discovery) | `API/BINANCE/{validator,public,discovery,rest_client,ws_depth_stream,ws_flow_stream,ws_spot_oracle}.py` | Пересечение `Futures ∩ Spot`, кэш спецификаций, чанкованные WS с автореконнектом | `DONE` |
-| **M3** | Математическое ядро и 2-фазный детектор климакса | `CORE/{models,config_models}.py`, `CORE/MATH/orderbook_math.py`, `CORE/SIGNAL/{market_state,climax_detector}.py` | Numba `@njit` VWAP/OBI/Hunter, O(1) deque-окна, 2-фазный детектор + анти-скам фильтр спота | `DONE` |
-| **M4** | Исполнение (Paper + Prod-ready), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Честный Post-Only trade-through, L2 VWAP fill, изолированная ликвидация, BE + Hunter + TTL | `DONE` |
-| **M5** | Аналитика, CascadeRecorder, Telegram и Оркестратор | `ANALYTICS/{equity_trajectory,live_analytics,cascade_recorder,plotter}.py`, `TG/*`, `CORE/orchestrator.py`, `main.py` | JSON/CSV/TXT/PNG графики, форвард-рекордер `+5s/+15s/+60s/+180s`, aiogram 3 панель + Heartbeat | `DONE` |
-| **M6** | Покрытие тестами и аудит Протокола Самсонова | `tests/test_*.py` (8 тестовых модулей, 26 тестов) | 100% PASS `unittest discover` (`26/26 OK`), автопроверка <=600 строк, шапок и 0 инлайн-импортов | `DONE` |
-| **M7** | Полевой прогон в Токио (Paper + Recorder 5–7 дней) | Live VPS Токио | Анализ `cascade_events_*.csv` и `trades_ledger_*.csv`, калибровка порогов перед `PROD` | `READY_FOR_VPS` |
+| **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.gitignore`, `CFG/app.json`, `CFG/top100_symbols.json`, `CFG/strategies/cascade_climax_{ioc,maker}_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init (`.env.example` удалён) | `DONE` |
+| **M2** | Сетевой слой Binance (Hedge REST + 4 WS + кэш Discovery) | `API/BINANCE/{validator,public,discovery,rest_client,cms_client,ws_depth_stream,ws_flow_stream,ws_spot_oracle}.py` | Hedge `positionSide`, пересечение `Futures ∩ Spot`, фильтр ≥ \$20M + кэш 1–7д + `top100_symbols.json` | `DONE` |
+| **M3** | Математическое ядро и 2-фазный Hedge-детектор климакса | `CORE/{models,config_models}.py`, `CORE/MATH/orderbook_math.py`, `CORE/SIGNAL/{market_state,climax_detector}.py` | Numba `@njit` VWAP/OBI/Hunter, O(1) deque-окна, 4 режима `sides.mode`, анти-скам фильтр спота | `DONE` |
+| **M4** | Исполнение (Paper + Prod Hedge), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Ключи `(symbol, side)`, L2 VWAP (`LIMIT_IOC`), strict trade-through (`POST_ONLY`), изолир. ликвидация, BE/Hunter/TTL | `DONE` |
+| **M5** | Аналитика, CascadeRecorder, Антиделистинг, TG и Оркестратор | `ANALYTICS/*`, `CORE/SERVICES/delisting_detector.py`, `TG/*`, `CORE/orchestrator.py`, `main.py` | JSON/CSV/TXT/PNG, `+5s/+15s/+60s/+180s` рекордер, двуконтурный антиделистинг, Active-Trade Protection, aiogram 3 | `DONE` |
+| **M6** | Покрытие тестами и аудит Протокола Самсонова | `tests/test_*.py` (9 модулей, 30 тестов) | **30/30 OK** (`unittest discover`), макс. файл 520 строк (≤ 600), 0 инлайн-импортов, `.env` вне git | `DONE` |
+| **M7** | Полевой бумажный прогон («с коробки» → Токио VPS, 5–7 дней) | Live Paper + `CascadeRecorder` | Сбор `cascade_events_*.csv` и `trades_ledger_*.csv`, калибровка порогов базиса/VWAP перед `PROD` | `READY_TO_RUN` |
 
 ---
 
-## 5. Открытые вопросы к старшему Тим Лиду (на калибровку перед продом)
+## 5. Решения Тим Лида и заметки калибровки перед запуском
 
-1. **Тип входного ордера на первом 7-дневном бумажном прогоне (`POST_ONLY_LIMIT` vs `LIMIT_IOC`):**
-   - В `cascade_climax_v1.json` стартово поставлен `POST_ONLY_LIMIT` (мейкер `0.0002`, TTL `2500` мс) с честной проверкой пробоя ценой `aggTrade`. Альтернатива — запустить 2 слота в `CFG/app.json` параллельно (`cascade_climax_maker` и `cascade_climax_ioc`), чтобы за неделю сравнить fill-rate и чистый EV лоб в лоб.
-2. **Обязательность фильтра `!forceOrder@arr` (`min_liq_usd`):**
-   - В базовом паспорте оставлен порог `min_liq_usd: 5000.0` (подтверждение реальной ликвидации на фьючерсе). Если на спокойном рынке сигналов окажется мало (< 3 в сутки), согласуем переключение на `null` (опора на `aggTrade` surge + `Perp-Spot basis`) для набора выборки.
-3. **Исключение мейджоров (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `BNBUSDT`):**
-   - У мейджоров стаканы глубокие и каскады редко дают отрыв `Perp vs Spot >= 0.8%`. Стартово они вынесены в `exclude_symbols` паспорта, фокус — топ-100 альткоинов по 24ч объёму `>= $15M` с активной парой на Binance Spot.
-4. **Торговля обеих сторон (`LONG` + `SHORT`) vs только `LONG` (ловля проливов):**
-   - На крипте проливы лонгов (LONG mean reversion) статистически более резкие и быстрые, чем откат шорт-сквизов (где возможна вторая волна пампа). В паспорте заложены раздельные флаги `allow_long: true`, `allow_short: true` — можно легко отключить `SHORT` на время первичной валидации.
-5. **Токен Telegram и `allowed_users`:**
-   - В `CFG/app.json` прописан `allowed_users: [610822492]` (как в `HRON_3` и `MarioPaper`). Перед запуском нужно вставить `TG_TOKEN_PAPER` в `.env`.
+- [x] **A/B-слоты входа:** реализованы оба (`cascade_climax_ioc_paper` включён по умолчанию как наиболее правдоподобный для бумаги; `cascade_climax_maker_paper` в резерве).
+- [x] **Порог `!forceOrder@arr`:** зафиксирован безопасный `min_liq_usd: 5000.0`.
+- [x] **Hedge-архитектура и стороны:** биржевой и концептуальный HEDGE априори; в паспорте 4 режима `sides.mode` (`single`, `both`, `long_only`, `short_only`), стартово `single`.
+- [x] **Вселенная монет и кэш:** `volume_filter` (≥ \$20M, кэш `CACHE/filtered_symbols_cache.json` на 3 суток) + альтернативный `static_list` (`CFG/top100_symbols.json`) + защита активных позиций при перебое кэша.
+- [x] **Антиделистинг:** внедрён двуконтурный детектор (порт `HRON_3` / `MarioBot`).
+- [ ] **Токен Telegram:** вставить `TG_TOKEN_PAPER` в `.env` перед запуском `python main.py`.
+- **Ожидаемая частота сделок на текущих жёстких порогах (запуск «с коробки»):** 0–1/сут в боковике, 1–4/сут в обычный день, 5–15 в шторм (кластерно). Если для ускорения сбора выборки в бумаге потребуется 5–15 сделок/сут, ослабить 3 порога в `cascade_climax_ioc_v1.json`: `min_basis_divergence_ratio` (`0.008 → 0.0035–0.0045`), `min_vwap_deviation_ratio` (`0.012 → 0.008`), `max_spot_move_ratio` (`0.015 → 0.025`).
 
 ---
 
-## 6. Реестр технического долга (Backlog для фазы PROD)
+## 6. Реестр технического долга (Backlog)
 
-- [ ] **TD-01 (PROD User Data Stream):** При переходе в `mode = "PROD"` (`dry_run = false`) добавить `API/BINANCE/ws_user_stream.py` (`listenKey` keepalive каждые 30 мин) для мгновенного получения `ORDER_TRADE_UPDATE` / `ACCOUNT_UPDATE` вместо REST-поллинга статуса ордеров.
+- [ ] **TD-01 (PROD User Data Stream):** При переходе в `mode = "PROD"` (`dry_run = false`) добавить `API/BINANCE/ws_user_stream.py` (`listenKey` keepalive каждые 30 мин) для мгновенного получения `ORDER_TRADE_UPDATE` / `ACCOUNT_UPDATE`.
 - [x] **TD-02 (Delisting Guard):** Портирован двуконтурный `CascadeDelistingDetector` из `HRON_3` / `MarioBot` (`API/BINANCE/cms_client.py` + `CORE/SERVICES/delisting_detector.py`).
 - [ ] **TD-03 (Funding Rate Guard):** Добавить кеширование `markPrice` / `fundingRate` (`!markPrice@arr@1s`) для фильтрации экстремального фандинга перед входом в контртренд.
 - [ ] **TD-04 (2-Process IPC Upgrade):** При масштабировании выше 150+ символов или переходе в HFT-прод вынести WS-стримы в отдельный процесс-хаб (по схеме `ProdSpread/CORE/ipc_socket.py`).
+- [ ] **TD-05 (Calibration Radar):** Опциональный 30-минутный отчёт в лог/TG по максимальному базису и счётчикам причин отказа (`BASIS_TOO_SMALL`, `LIQ_TOO_SMALL`, `SPOT_UNSTABLE_RUG_GUARD`) для быстрой калибровки на бумаге.
