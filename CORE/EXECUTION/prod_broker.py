@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: CORE/EXECUTION/prod_broker.py
-# ROLE: Prod-ready Binance Futures ExecutionBroker (ISOLATED margin + dry_run safety lock)
+# ROLE: Prod-ready Hedge-mode Binance Futures ExecutionBroker (ISOLATED + positionSide + dry_run)
 # ============================================================
 
 from __future__ import annotations
@@ -15,16 +15,24 @@ from CORE.EXECUTION.base_broker import ExecutionBroker
 from CORE.EXECUTION.exit_engine import CascadeExitEngine
 from CORE.EXECUTION.runtime_state_store import RuntimeStateStore
 from CORE.MATH.orderbook_math import OrderbookMath
-from CORE.models import AggTrade, ClosedTrade, DepthSnapshot, OpenPosition, OrderPlan, PendingOrder
+from CORE.models import (
+    AggTrade,
+    ClosedTrade,
+    DepthSnapshot,
+    OpenPosition,
+    OrderPlan,
+    PendingOrder,
+    PositionKey,
+    SideType,
+)
 
 
 class ProdExecutionBroker(ExecutionBroker):
     """
-    Production Binance USD-M Futures broker implementing the exact same ExecutionBroker
-    contract as PaperExecutionBroker:
-    - enforces ISOLATED margin and leverage once per symbol;
-    - dispatches POST_ONLY_LIMIT (GTX), LIMIT_IOC (IOC), or MARKET reduceOnly exits;
-    - respects binance.dry_run flag in CFG/app.json so PROD can be dry-tested safely.
+    Production Binance USD-M Futures Hedge broker implementing ExecutionBroker:
+    - enforces account HEDGE mode (dualSidePosition=true) + per-symbol ISOLATED margin & leverage;
+    - sends explicit positionSide='LONG'|'SHORT' on every entry & exit (never reduceOnly);
+    - enforces passport.sides.mode ('single'|'both'|'long_only'|'short_only') and dry_run lock.
     """
 
     def __init__(
@@ -48,10 +56,11 @@ class ProdExecutionBroker(ExecutionBroker):
 
         self.start_balance_usd: float = slot_cfg.start_balance_usd
         self.balance_usd: float = slot_cfg.start_balance_usd
-        self.positions: Dict[str, OpenPosition] = {}
-        self.pending_orders: Dict[str, PendingOrder] = {}
+        self.positions: Dict[PositionKey, OpenPosition] = {}
+        self.pending_orders: Dict[PositionKey, PendingOrder] = {}
         self.last_depths: Dict[str, DepthSnapshot] = {}
         self.last_prices: Dict[str, float] = {}
+        self._hedge_mode_ready: bool = False
         self._isolated_ready: Set[str] = set()
 
     def restore_and_sync(self, symbols: Sequence[str]) -> int:
@@ -59,25 +68,62 @@ class ProdExecutionBroker(ExecutionBroker):
         self.balance_usd = float(meta["realized_balance_usd"])
         self.positions = self.runtime_store.load_slot_positions(self.slot_cfg.slot_id, symbols)
         self.logger.info(
-            f"[PROD dry_run={self.rest.dry_run}] Restored slot={self.slot_cfg.slot_id}: open={len(self.positions)}"
+            f"[PROD HEDGE dry_run={self.rest.dry_run}] Restored slot={self.slot_cfg.slot_id}: open_legs={len(self.positions)}"
         )
         return len(self.positions)
 
     def _persist(self, symbol: str) -> None:
-        self.runtime_store.save_symbol_position(self.slot_cfg.slot_id, symbol, self.positions.get(symbol))
+        sym = symbol.upper()
+        self.runtime_store.save_symbol_sides(
+            self.slot_cfg.slot_id,
+            sym,
+            self.positions.get((sym, "LONG")),
+            self.positions.get((sym, "SHORT")),
+        )
         self.runtime_store.save_slot_meta(self.slot_cfg.slot_id, self.start_balance_usd, self.balance_usd)
 
-    def has_open_position(self, symbol: str) -> bool:
-        return symbol.upper() in self.positions
+    def has_open_position(self, symbol: str, side: Optional[SideType] = None) -> bool:
+        sym = symbol.upper()
+        if side is not None:
+            return (sym, side) in self.positions
+        return ((sym, "LONG") in self.positions) or ((sym, "SHORT") in self.positions)
 
-    def has_pending_order(self, symbol: str) -> bool:
-        return symbol.upper() in self.pending_orders
+    def has_pending_order(self, symbol: str, side: Optional[SideType] = None) -> bool:
+        sym = symbol.upper()
+        if side is not None:
+            return (sym, side) in self.pending_orders
+        return ((sym, "LONG") in self.pending_orders) or ((sym, "SHORT") in self.pending_orders)
 
-    def get_open_position(self, symbol: str) -> Optional[OpenPosition]:
-        return self.positions.get(symbol.upper())
+    def get_open_position(self, symbol: str, side: SideType) -> Optional[OpenPosition]:
+        return self.positions.get((symbol.upper(), side))
 
-    def get_all_open_positions(self) -> Dict[str, OpenPosition]:
+    def get_all_open_positions(self) -> Dict[PositionKey, OpenPosition]:
         return dict(self.positions)
+
+    def get_active_symbols(self) -> Set[str]:
+        syms: Set[str] = {sym for sym, _ in self.positions.keys()}
+        syms.update(sym for sym, _ in self.pending_orders.keys())
+        return syms
+
+    def get_blocked_sides(self, symbol: str) -> Set[SideType]:
+        sym = symbol.upper()
+        blocked: Set[SideType] = set()
+        sides_cfg = self.passport.sides
+        if not sides_cfg.allows_long:
+            blocked.add("LONG")
+        if not sides_cfg.allows_short:
+            blocked.add("SHORT")
+
+        has_long = ((sym, "LONG") in self.positions) or ((sym, "LONG") in self.pending_orders)
+        has_short = ((sym, "SHORT") in self.positions) or ((sym, "SHORT") in self.pending_orders)
+        if has_long:
+            blocked.add("LONG")
+        if has_short:
+            blocked.add("SHORT")
+        if (not sides_cfg.allows_simultaneous_hedge) and (has_long or has_short):
+            blocked.add("LONG")
+            blocked.add("SHORT")
+        return blocked
 
     def open_positions_count(self) -> int:
         return len(self.positions)
@@ -93,7 +139,7 @@ class ProdExecutionBroker(ExecutionBroker):
 
     def get_equity_usd(self) -> float:
         unr = 0.0
-        for sym, pos in self.positions.items():
+        for (sym, _side), pos in self.positions.items():
             px = self.last_prices.get(sym, pos.entry_price)
             raw_pnl = (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
             unr += max(-pos.margin_usd, raw_pnl)
@@ -110,7 +156,14 @@ class ProdExecutionBroker(ExecutionBroker):
         self.last_prices[trade.symbol.upper()] = trade.price
         return []
 
-    async def _ensure_isolated_and_leverage(self, symbol: str) -> bool:
+    async def _ensure_hedge_and_isolated(self, symbol: str) -> bool:
+        if not self._hedge_mode_ready:
+            res_h = await self.rest.set_position_mode_hedge()
+            if not res_h.success:
+                self.logger.error(f"[PROD] Failed HEDGE position mode setup: {res_h.error_msg}")
+                return False
+            self._hedge_mode_ready = True
+
         if symbol in self._isolated_ready:
             return True
         res_m = await self.rest.set_isolated_margin(symbol)
@@ -126,21 +179,21 @@ class ProdExecutionBroker(ExecutionBroker):
 
     async def submit_entry(self, plan: OrderPlan, depth: Optional[DepthSnapshot]) -> Tuple[bool, str]:
         sym = plan.symbol.upper()
-        if sym in self.positions or sym in self.pending_orders:
-            return False, "SYMBOL_BUSY"
+        if plan.side in self.get_blocked_sides(sym):
+            return False, f"SIDE_BLOCKED:{self.passport.sides.mode}"
         if (len(self.positions) + len(self.pending_orders)) >= self.slot_cfg.max_open_positions:
             return False, "MAX_OPEN_POSITIONS"
-        if not await self._ensure_isolated_and_leverage(sym):
+        if not await self._ensure_hedge_and_isolated(sym):
             return False, "MARGIN_SETUP_FAILED"
 
         order_side = "BUY" if plan.side == "LONG" else "SELL"
         res = await self.rest.place_order(
             symbol=sym,
             order_side=order_side,
+            position_side=plan.side,
             order_type=plan.order_type,
             qty=plan.qty,
             price=plan.limit_price,
-            reduce_only=False,
         )
         if not res.success or not isinstance(res.data, dict):
             return False, f"REST_REJECTED:{res.error_msg}"
@@ -148,9 +201,10 @@ class ProdExecutionBroker(ExecutionBroker):
         status = str(res.data.get("status") or "").upper()
         exec_qty = float(res.data.get("executedQty") or 0.0)
         avg_px = float(res.data.get("avgPrice") or plan.limit_price or plan.entry_ref_price)
+        key: PositionKey = (sym, plan.side)
 
         if status == "NEW" and exec_qty <= 0.0 and plan.limit_price is not None:
-            self.pending_orders[sym] = PendingOrder(
+            self.pending_orders[key] = PendingOrder(
                 order_id=str(res.data.get("orderId") or ""),
                 symbol=sym,
                 side=plan.side,
@@ -181,7 +235,7 @@ class ProdExecutionBroker(ExecutionBroker):
         liq_px = CascadeExitEngine.calc_isolated_liquidation_price(
             avg_px, plan.side, plan.leverage, self.passport.execution.maintenance_margin_ratio
         )
-        self.positions[sym] = OpenPosition(
+        self.positions[key] = OpenPosition(
             symbol=sym,
             side=plan.side,
             qty=exec_qty,
@@ -206,13 +260,15 @@ class ProdExecutionBroker(ExecutionBroker):
     async def submit_close(
         self,
         symbol: str,
+        side: SideType,
         reason: str,
         depth: Optional[DepthSnapshot] = None,
         target_price: Optional[float] = None,
         now_ms: Optional[int] = None,
     ) -> Optional[ClosedTrade]:
         sym = symbol.upper()
-        pos = self.positions.get(sym)
+        key: PositionKey = (sym, side)
+        pos = self.positions.get(key)
         if pos is None:
             return None
 
@@ -221,20 +277,24 @@ class ProdExecutionBroker(ExecutionBroker):
         res = await self.rest.place_order(
             symbol=sym,
             order_side=close_side,
+            position_side=pos.side,
             order_type="LIMIT_IOC" if use_ioc else "MARKET",
             qty=pos.qty,
             price=target_price if use_ioc else None,
-            reduce_only=True,
         )
         if not res.success and use_ioc:
             res = await self.rest.place_order(
-                symbol=sym, order_side=close_side, order_type="MARKET", qty=pos.qty, reduce_only=True
+                symbol=sym,
+                order_side=close_side,
+                position_side=pos.side,
+                order_type="MARKET",
+                qty=pos.qty,
             )
         if not res.success:
-            self.logger.error(f"[PROD] Close failed for {sym} ({reason}): {res.error_msg}")
+            self.logger.error(f"[PROD] Close failed for {sym} {side} ({reason}): {res.error_msg}")
             return None
 
-        del self.positions[sym]
+        del self.positions[key]
         ts_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
         avg_exit = float(res.data.get("avgPrice") or 0.0) if isinstance(res.data, dict) else 0.0
         exit_px = avg_exit if avg_exit > 0.0 else self.last_prices.get(sym, pos.entry_price)
@@ -267,21 +327,46 @@ class ProdExecutionBroker(ExecutionBroker):
             self.analytics.record_closed_trade(trade, self.get_equity_usd())
         return trade
 
+    async def cancel_pending_orders_for_symbol(self, symbol: str) -> int:
+        sym = symbol.upper()
+        canceled = 0
+        for side in ("LONG", "SHORT"):
+            order = self.pending_orders.pop((sym, side), None)  # type: ignore[arg-type]
+            if order is not None:
+                await self.rest.cancel_order(sym, order.order_id)
+                canceled += 1
+        return canceled
+
+    async def close_all_sides(
+        self,
+        symbol: str,
+        reason: str,
+        now_ms: Optional[int] = None,
+    ) -> List[ClosedTrade]:
+        sym = symbol.upper()
+        closed: List[ClosedTrade] = []
+        for side in ("LONG", "SHORT"):
+            if (sym, side) in self.positions:
+                trade = await self.submit_close(sym, side, reason, now_ms=now_ms)  # type: ignore[arg-type]
+                if trade is not None:
+                    closed.append(trade)
+        return closed
+
     async def evaluate_maintenance(self, now_ms: int) -> Tuple[List[PendingOrder], List[ClosedTrade]]:
         expired: List[PendingOrder] = []
-        for sym, order in list(self.pending_orders.items()):
+        for key, order in list(self.pending_orders.items()):
             if now_ms >= order.expires_ts_ms:
-                await self.rest.cancel_order(sym, order.order_id)
-                expired.append(self.pending_orders.pop(sym))
+                await self.rest.cancel_order(order.symbol, order.order_id)
+                expired.append(self.pending_orders.pop(key))
 
         closed: List[ClosedTrade] = []
-        for sym, pos in list(self.positions.items()):
+        for (sym, side), pos in list(self.positions.items()):
             px = self.last_prices.get(sym)
             if px is None:
                 continue
             reason, target_px = self.exit_engine.evaluate_exit(pos, px, self.last_depths.get(sym), now_ms)
             if reason is not None:
-                trade = await self.submit_close(sym, reason, target_price=target_px, now_ms=now_ms)
+                trade = await self.submit_close(sym, side, reason, target_price=target_px, now_ms=now_ms)
                 if trade is not None:
                     closed.append(trade)
         return expired, closed

@@ -85,9 +85,10 @@ class CascadeTelegramRouter:
             lines.extend(
                 [
                     "",
-                    f"🎯 <b>Слот #1:</b> <code>{slot.slot_cfg.slot_id}</code> ({slot.passport.execution.entry_order_type})",
+                    f"🎯 <b>Слот #1:</b> <code>{slot.slot_cfg.slot_id}</code> "
+                    f"({slot.passport.execution.entry_order_type} | sides=<code>{slot.passport.sides.mode}</code>)",
                     f"Изолирка: <code>${slot.slot_cfg.margin_per_trade_usd:.2f}</code> × <code>{slot.slot_cfg.leverage}x</code>",
-                    f"Equity: <b>${eq:,.2f}</b> | Открыто: <b>{len(open_pos)}/{slot.slot_cfg.max_open_positions}</b> "
+                    f"Equity: <b>${eq:,.2f}</b> | Открыто ног: <b>{len(open_pos)}/{slot.slot_cfg.max_open_positions}</b> "
                     f"| Pending: <code>{pending_cnt}</code>",
                     f"CascadeRecorder: <code>{slot.recorder.recorded_count}</code> заверш. / "
                     f"<code>{slot.recorder.active_tracks_count()}</code> актив.",
@@ -96,7 +97,7 @@ class CascadeTelegramRouter:
             if open_pos:
                 lines.append("")
                 lines.append("📌 <b>Открытые позиции:</b>")
-                for sym, pos in sorted(open_pos.items()):
+                for (sym, _side), pos in sorted(open_pos.items()):
                     px = float(last_px.get(sym, pos.entry_price))
                     upnl = (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
                     be_tag = " [BE]" if pos.breakeven_activated else ""

@@ -19,6 +19,7 @@ from consts import (
     CACHE_DIR,
     LOG_DIR,
     RUNTIME_DIR,
+    STATE_ROOT,
     STRATEGIES_DIR,
     TG_CHAT_ID_OVERRIDE,
     resolve_tg_token,
@@ -33,6 +34,7 @@ async def run_bot() -> None:
 
     orchestrator = BotOrchestrator(
         app_cfg=APP_CFG,
+        state_root=STATE_ROOT,
         strategies_dir=STRATEGIES_DIR,
         runtime_dir=RUNTIME_DIR,
         analytics_dir=ANALYTICS_DIR,

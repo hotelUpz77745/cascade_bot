@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ANALYTICS.equity_trajectory import EquitySnapshotStore
 from CORE.EXECUTION.runtime_state_store import atomic_write_json
-from CORE.models import ClosedTrade, OpenPosition
+from CORE.models import ClosedTrade, OpenPosition, PositionKey
 
 
 class LiveAnalyticsManager:
@@ -158,7 +158,7 @@ class LiveAnalyticsManager:
 
     def update_open_positions(
         self,
-        positions: Dict[str, OpenPosition],
+        positions: Dict[PositionKey, OpenPosition],
         last_prices: Dict[str, float],
         current_equity_usd: float,
         now_ms: Optional[int] = None,
@@ -167,7 +167,7 @@ class LiveAnalyticsManager:
         longs = 0
         shorts = 0
         unr = 0.0
-        for sym, pos in positions.items():
+        for (sym, _side), pos in positions.items():
             if pos.side == "LONG":
                 longs += 1
             else:

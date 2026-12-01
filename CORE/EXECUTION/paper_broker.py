@@ -1,13 +1,13 @@
 # ============================================================
 # FILE: CORE/EXECUTION/paper_broker.py
-# ROLE: Realistic PAPER broker (strict Post-Only trade-through, L2 VWAP fills, isolated liquidation)
+# ROLE: Realistic Hedge-ready PAPER broker (L2 VWAP, strict Post-Only trade-through, isolated liquidation)
 # ============================================================
 
 from __future__ import annotations
 
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from c_log import UnifiedLogger
 from CORE.config_models import SlotConfig, StrategyPassport
@@ -15,16 +15,25 @@ from CORE.EXECUTION.base_broker import ExecutionBroker
 from CORE.EXECUTION.exit_engine import CascadeExitEngine
 from CORE.EXECUTION.runtime_state_store import RuntimeStateStore
 from CORE.MATH.orderbook_math import OrderbookMath
-from CORE.models import AggTrade, ClosedTrade, DepthSnapshot, OpenPosition, OrderPlan, PendingOrder
+from CORE.models import (
+    AggTrade,
+    ClosedTrade,
+    DepthSnapshot,
+    OpenPosition,
+    OrderPlan,
+    PendingOrder,
+    PositionKey,
+    SideType,
+)
 
 
 class PaperExecutionBroker(ExecutionBroker):
     """
-    Honest live-tick paper broker built to avoid PaperSpread illusions:
-    - POST_ONLY_LIMIT: fills ONLY when a live aggTrade strictly trades through limit_price (maker fee);
-    - LIMIT_IOC: fills against live L2 orderbook via Numba VWAP with volatility discount (taker fee);
-    - Isolated margin accounting: locks margin_usd per position and caps loss at isolated liquidation;
-    - Persists every state change atomically via RuntimeStateStore.
+    Honest live-tick Hedge-mode paper broker:
+    - keyed by (symbol, side), enforcing passport.sides.mode ('single'|'both'|'long_only'|'short_only');
+    - LIMIT_IOC: conservative Numba VWAP fill over live L2 depth with volatility discount (taker fee);
+    - POST_ONLY_LIMIT: fills ONLY on strict trade-through by live aggTrade (maker fee);
+    - Isolated margin accounting + liquidation cap at -margin_usd per leg + atomic runtime persistence.
     """
 
     def __init__(
@@ -46,8 +55,8 @@ class PaperExecutionBroker(ExecutionBroker):
 
         self.start_balance_usd: float = slot_cfg.start_balance_usd
         self.balance_usd: float = slot_cfg.start_balance_usd
-        self.positions: Dict[str, OpenPosition] = {}
-        self.pending_orders: Dict[str, PendingOrder] = {}
+        self.positions: Dict[PositionKey, OpenPosition] = {}
+        self.pending_orders: Dict[PositionKey, PendingOrder] = {}
         self.last_depths: Dict[str, DepthSnapshot] = {}
         self.last_prices: Dict[str, float] = {}
 
@@ -57,12 +66,18 @@ class PaperExecutionBroker(ExecutionBroker):
         self.positions = self.runtime_store.load_slot_positions(self.slot_cfg.slot_id, symbols)
         self.runtime_store.save_slot_meta(self.slot_cfg.slot_id, self.start_balance_usd, self.balance_usd)
         self.logger.info(
-            f"[PAPER] Restored slot={self.slot_cfg.slot_id}: balance=${self.balance_usd:.2f}, open={len(self.positions)}"
+            f"[PAPER] Restored slot={self.slot_cfg.slot_id}: balance=${self.balance_usd:.2f}, open_legs={len(self.positions)}"
         )
         return len(self.positions)
 
     def _persist(self, symbol: str) -> None:
-        self.runtime_store.save_symbol_position(self.slot_cfg.slot_id, symbol, self.positions.get(symbol))
+        sym = symbol.upper()
+        self.runtime_store.save_symbol_sides(
+            self.slot_cfg.slot_id,
+            sym,
+            self.positions.get((sym, "LONG")),
+            self.positions.get((sym, "SHORT")),
+        )
         self.runtime_store.save_slot_meta(self.slot_cfg.slot_id, self.start_balance_usd, self.balance_usd)
 
     def _locked_margin_usd(self) -> float:
@@ -70,17 +85,48 @@ class PaperExecutionBroker(ExecutionBroker):
         ord_m = sum(o.margin_usd for o in self.pending_orders.values())
         return pos_m + ord_m
 
-    def has_open_position(self, symbol: str) -> bool:
-        return symbol.upper() in self.positions
+    def has_open_position(self, symbol: str, side: Optional[SideType] = None) -> bool:
+        sym = symbol.upper()
+        if side is not None:
+            return (sym, side) in self.positions
+        return ((sym, "LONG") in self.positions) or ((sym, "SHORT") in self.positions)
 
-    def has_pending_order(self, symbol: str) -> bool:
-        return symbol.upper() in self.pending_orders
+    def has_pending_order(self, symbol: str, side: Optional[SideType] = None) -> bool:
+        sym = symbol.upper()
+        if side is not None:
+            return (sym, side) in self.pending_orders
+        return ((sym, "LONG") in self.pending_orders) or ((sym, "SHORT") in self.pending_orders)
 
-    def get_open_position(self, symbol: str) -> Optional[OpenPosition]:
-        return self.positions.get(symbol.upper())
+    def get_open_position(self, symbol: str, side: SideType) -> Optional[OpenPosition]:
+        return self.positions.get((symbol.upper(), side))
 
-    def get_all_open_positions(self) -> Dict[str, OpenPosition]:
+    def get_all_open_positions(self) -> Dict[PositionKey, OpenPosition]:
         return dict(self.positions)
+
+    def get_active_symbols(self) -> Set[str]:
+        syms: Set[str] = {sym for sym, _ in self.positions.keys()}
+        syms.update(sym for sym, _ in self.pending_orders.keys())
+        return syms
+
+    def get_blocked_sides(self, symbol: str) -> Set[SideType]:
+        sym = symbol.upper()
+        blocked: Set[SideType] = set()
+        sides_cfg = self.passport.sides
+        if not sides_cfg.allows_long:
+            blocked.add("LONG")
+        if not sides_cfg.allows_short:
+            blocked.add("SHORT")
+
+        has_long = ((sym, "LONG") in self.positions) or ((sym, "LONG") in self.pending_orders)
+        has_short = ((sym, "SHORT") in self.positions) or ((sym, "SHORT") in self.pending_orders)
+        if has_long:
+            blocked.add("LONG")
+        if has_short:
+            blocked.add("SHORT")
+        if (not sides_cfg.allows_simultaneous_hedge) and (has_long or has_short):
+            blocked.add("LONG")
+            blocked.add("SHORT")
+        return blocked
 
     def open_positions_count(self) -> int:
         return len(self.positions)
@@ -96,7 +142,7 @@ class PaperExecutionBroker(ExecutionBroker):
 
     def get_equity_usd(self) -> float:
         unr = 0.0
-        for sym, pos in self.positions.items():
+        for (sym, _side), pos in self.positions.items():
             px = self.last_prices.get(sym, pos.entry_price)
             raw_pnl = (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
             unr += max(-pos.margin_usd, raw_pnl)
@@ -110,49 +156,45 @@ class PaperExecutionBroker(ExecutionBroker):
             self.last_prices[sym] = mid
 
     def on_agg_trade(self, trade: AggTrade) -> List[OpenPosition]:
-        """Checks resting POST_ONLY_LIMIT orders for strict trade-through execution."""
         sym = trade.symbol.upper()
         self.last_prices[sym] = trade.price
         filled: List[OpenPosition] = []
 
-        order = self.pending_orders.get(sym)
-        if order is None:
-            return filled
-        if trade.event_time_ms > order.expires_ts_ms:
-            return filled
-
-        # Strict trade-through: price must cross strictly past our resting passive limit
-        is_crossed = (
-            (order.side == "LONG" and trade.price < order.limit_price)
-            or (order.side == "SHORT" and trade.price > order.limit_price)
-        )
-        if not is_crossed:
-            return filled
-
-        del self.pending_orders[sym]
-        pos = self._activate_position(
-            symbol=sym,
-            side=order.side,
-            order_type=order.order_type,
-            qty=order.qty,
-            fill_price=order.limit_price,
-            fill_ts_ms=trade.event_time_ms,
-            margin_usd=order.margin_usd,
-            leverage=order.leverage,
-            stop_loss=order.stop_loss,
-            take_profit=order.take_profit,
-            fee_rate=self.passport.execution.maker_fee_rate,
-            extreme_price=order.extreme_price,
-            spot_price=order.spot_price,
-            vwap_price=order.vwap_price,
-        )
-        filled.append(pos)
+        for side in ("LONG", "SHORT"):
+            key: PositionKey = (sym, side)  # type: ignore[assignment]
+            order = self.pending_orders.get(key)
+            if order is None or trade.event_time_ms > order.expires_ts_ms:
+                continue
+            is_crossed = (
+                (order.side == "LONG" and trade.price < order.limit_price)
+                or (order.side == "SHORT" and trade.price > order.limit_price)
+            )
+            if not is_crossed:
+                continue
+            del self.pending_orders[key]
+            pos = self._activate_position(
+                symbol=sym,
+                side=order.side,
+                order_type=order.order_type,
+                qty=order.qty,
+                fill_price=order.limit_price,
+                fill_ts_ms=trade.event_time_ms,
+                margin_usd=order.margin_usd,
+                leverage=order.leverage,
+                stop_loss=order.stop_loss,
+                take_profit=order.take_profit,
+                fee_rate=self.passport.execution.maker_fee_rate,
+                extreme_price=order.extreme_price,
+                spot_price=order.spot_price,
+                vwap_price=order.vwap_price,
+            )
+            filled.append(pos)
         return filled
 
     async def submit_entry(self, plan: OrderPlan, depth: Optional[DepthSnapshot]) -> Tuple[bool, str]:
         sym = plan.symbol.upper()
-        if sym in self.positions or sym in self.pending_orders:
-            return False, "SYMBOL_BUSY"
+        if plan.side in self.get_blocked_sides(sym):
+            return False, f"SIDE_BLOCKED:{self.passport.sides.mode}"
         if (len(self.positions) + len(self.pending_orders)) >= self.slot_cfg.max_open_positions:
             return False, "MAX_OPEN_POSITIONS"
 
@@ -160,10 +202,11 @@ class PaperExecutionBroker(ExecutionBroker):
         if free_margin < plan.margin_usd:
             return False, "INSUFFICIENT_MARGIN"
 
+        key: PositionKey = (sym, plan.side)
         if plan.order_type == "POST_ONLY_LIMIT":
             if plan.limit_price is None or plan.limit_price <= 0.0:
                 return False, "INVALID_LIMIT_PRICE"
-            order = PendingOrder(
+            self.pending_orders[key] = PendingOrder(
                 order_id=f"paper_{uuid.uuid4().hex[:10]}",
                 symbol=sym,
                 side=plan.side,
@@ -180,14 +223,12 @@ class PaperExecutionBroker(ExecutionBroker):
                 spot_price=plan.spot_price,
                 vwap_price=plan.vwap_price,
             )
-            self.pending_orders[sym] = order
             self.logger.info(
                 f"[PAPER PENDING] {sym} {plan.side} POST_ONLY qty={plan.qty:.6g} "
                 f"limit={plan.limit_price:.6g} ttl={plan.entry_ttl_ms}ms"
             )
             return True, "PENDING_POST_ONLY"
 
-        # LIMIT_IOC / MARKET immediate simulation over real L2 orderbook
         book = depth if depth is not None else self.last_depths.get(sym)
         exe = self.passport.execution
         is_buy = plan.side == "LONG"
@@ -229,7 +270,7 @@ class PaperExecutionBroker(ExecutionBroker):
         self,
         *,
         symbol: str,
-        side: Any,
+        side: SideType,
         order_type: Any,
         qty: float,
         fill_price: float,
@@ -243,8 +284,7 @@ class PaperExecutionBroker(ExecutionBroker):
         spot_price: float,
         vwap_price: float,
     ) -> OpenPosition:
-        notional = qty * fill_price
-        entry_fee = notional * fee_rate
+        entry_fee = (qty * fill_price) * fee_rate
         self.balance_usd -= entry_fee
 
         liq_price = CascadeExitEngine.calc_isolated_liquidation_price(
@@ -272,7 +312,7 @@ class PaperExecutionBroker(ExecutionBroker):
             vwap_at_entry=vwap_price,
             peak_favorable_price=fill_price,
         )
-        self.positions[symbol] = pos
+        self.positions[(symbol, side)] = pos
         self.last_prices[symbol] = fill_price
         self._persist(symbol)
 
@@ -296,13 +336,14 @@ class PaperExecutionBroker(ExecutionBroker):
     async def submit_close(
         self,
         symbol: str,
+        side: SideType,
         reason: str,
         depth: Optional[DepthSnapshot] = None,
         target_price: Optional[float] = None,
         now_ms: Optional[int] = None,
     ) -> Optional[ClosedTrade]:
         sym = symbol.upper()
-        pos = self.positions.pop(sym, None)
+        pos = self.positions.pop((sym, side), None)
         if pos is None:
             return None
 
@@ -314,7 +355,6 @@ class PaperExecutionBroker(ExecutionBroker):
         if reason == "ISOLATED_LIQUIDATION":
             exit_px = pos.liquidation_price
             exit_fee = (exit_px * pos.qty) * exe.taker_fee_rate
-            # Isolated margin loss cannot exceed allocated margin_usd
             net_pnl = -pos.margin_usd
             gross_pnl = net_pnl + pos.entry_fee_usd + exit_fee
             self.balance_usd += (pos.entry_fee_usd - pos.margin_usd)
@@ -384,15 +424,38 @@ class PaperExecutionBroker(ExecutionBroker):
         )
         return trade
 
+    async def cancel_pending_orders_for_symbol(self, symbol: str) -> int:
+        sym = symbol.upper()
+        canceled = 0
+        for side in ("LONG", "SHORT"):
+            if self.pending_orders.pop((sym, side), None) is not None:  # type: ignore[arg-type]
+                canceled += 1
+        return canceled
+
+    async def close_all_sides(
+        self,
+        symbol: str,
+        reason: str,
+        now_ms: Optional[int] = None,
+    ) -> List[ClosedTrade]:
+        sym = symbol.upper()
+        closed: List[ClosedTrade] = []
+        for side in ("LONG", "SHORT"):
+            if (sym, side) in self.positions:
+                trade = await self.submit_close(sym, side, reason, now_ms=now_ms)  # type: ignore[arg-type]
+                if trade is not None:
+                    closed.append(trade)
+        return closed
+
     async def evaluate_maintenance(self, now_ms: int) -> Tuple[List[PendingOrder], List[ClosedTrade]]:
         expired: List[PendingOrder] = []
-        for sym, order in list(self.pending_orders.items()):
+        for key, order in list(self.pending_orders.items()):
             if now_ms >= order.expires_ts_ms:
-                expired.append(self.pending_orders.pop(sym))
-                self.logger.info(f"[PAPER EXPIRED] {sym} {order.side} POST_ONLY limit={order.limit_price:.6g}")
+                expired.append(self.pending_orders.pop(key))
+                self.logger.info(f"[PAPER EXPIRED] {order.symbol} {order.side} POST_ONLY limit={order.limit_price:.6g}")
 
         closed: List[ClosedTrade] = []
-        for sym, pos in list(self.positions.items()):
+        for (sym, side), pos in list(self.positions.items()):
             px = self.last_prices.get(sym)
             if px is None:
                 continue
@@ -401,9 +464,9 @@ class PaperExecutionBroker(ExecutionBroker):
             reason, target_px = self.exit_engine.evaluate_exit(pos, px, depth, now_ms)
             if pos.breakeven_activated and not prev_be:
                 self._persist(sym)
-                self.logger.info(f"[PAPER BE] {sym} {pos.side} SL moved to breakeven {pos.stop_loss:.6g}")
+                self.logger.info(f"[PAPER BE] {sym} {side} SL moved to breakeven {pos.stop_loss:.6g}")
             if reason is not None:
-                trade = await self.submit_close(sym, reason, depth=depth, target_price=target_px, now_ms=now_ms)
+                trade = await self.submit_close(sym, side, reason, depth=depth, target_price=target_px, now_ms=now_ms)
                 if trade is not None:
                     closed.append(trade)
         return expired, closed

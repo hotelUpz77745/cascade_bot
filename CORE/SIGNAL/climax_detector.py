@@ -1,22 +1,22 @@
 # ============================================================
 # FILE: CORE/SIGNAL/climax_detector.py
-# ROLE: 2-phase liquidation cascade climax detector (Arming -> Exhaustion/Rebound/OBI)
+# ROLE: 2-phase liquidation cascade climax detector with Hedge-keyed (symbol, side) state and 4 side modes
 # ============================================================
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 from CORE.config_models import StrategyPassport
 from CORE.MATH.orderbook_math import OrderbookMath
-from CORE.models import CascadeSignal, SideType
+from CORE.models import CascadeSignal, PositionKey, SideType
 from CORE.SIGNAL.market_state import SymbolMarketState
 
 
 @dataclass
 class ArmingContext:
-    """Intermediate state while a symbol's cascade is armed and awaiting climax exhaustion."""
+    """Intermediate state while a (symbol, side) cascade is armed and awaiting climax exhaustion."""
 
     side: SideType
     armed_ts_ms: int
@@ -31,59 +31,92 @@ class ArmingContext:
 
 class CascadeClimaxDetector:
     """
-    2-phase liquidation cascade mean-reversion detector (Track #1 / Variant A):
-    - Phase 1 (ARMING): detects abnormal aggressive aggTrade surge + Perp/Spot basis divergence
-      + 3m VWAP displacement + Spot anti-rug stability + optional !forceOrder confirmation.
-    - Phase 2 (EXHAUSTION): waits for aggressive flow deceleration, micro-rebound off the
-      cascade extreme, and non-hostile L2 OBI before emitting a CascadeSignal.
+    2-phase liquidation cascade mean-reversion detector (Track #1 / Variant A) with Hedge support:
+    - supports 4 side modes from passport.sides.mode: 'single' | 'both' | 'long_only' | 'short_only';
+    - Phase 1 (ARMING): aggTrade surge + Perp/Spot basis divergence + 3m VWAP dev + Spot anti-rug + !forceOrder;
+    - Phase 2 (EXHAUSTION): deceleration + micro-rebound off extreme + L2 OBI absorption confirmation.
     """
 
     def __init__(self, passport: StrategyPassport):
         self.passport = passport
-        self._armed: Dict[str, ArmingContext] = {}
-        self._cooldown_until_ms: Dict[str, int] = {}
+        self._armed: Dict[PositionKey, ArmingContext] = {}
+        self._cooldown_until_ms: Dict[PositionKey, int] = {}
 
-    def set_cooldown(self, symbol: str, now_ms: int) -> None:
+    def set_cooldown(self, symbol: str, side: SideType, now_ms: int) -> None:
+        key: PositionKey = (symbol.upper().strip(), side)
+        self._armed.pop(key, None)
+        self._cooldown_until_ms[key] = int(now_ms) + self.passport.windows_ms.symbol_cooldown_ms
+
+    def set_symbol_cooldown(self, symbol: str, now_ms: int) -> None:
         sym = symbol.upper().strip()
-        self._armed.pop(sym, None)
-        self._cooldown_until_ms[sym] = int(now_ms) + self.passport.windows_ms.symbol_cooldown_ms
+        for side in ("LONG", "SHORT"):
+            self.set_cooldown(sym, side, now_ms)  # type: ignore[arg-type]
 
-    def clear_armed(self, symbol: str) -> None:
-        self._armed.pop(symbol.upper().strip(), None)
+    def clear_armed(self, symbol: str, side: Optional[SideType] = None) -> None:
+        sym = symbol.upper().strip()
+        if side is not None:
+            self._armed.pop((sym, side), None)
+        else:
+            self._armed.pop((sym, "LONG"), None)
+            self._armed.pop((sym, "SHORT"), None)
 
-    def get_armed_context(self, symbol: str) -> Optional[ArmingContext]:
-        return self._armed.get(symbol.upper().strip())
+    def get_armed_context(self, symbol: str, side: Optional[SideType] = None) -> Optional[ArmingContext]:
+        sym = symbol.upper().strip()
+        if side is not None:
+            return self._armed.get((sym, side))
+        return self._armed.get((sym, "LONG")) or self._armed.get((sym, "SHORT"))
+
+    def _is_side_allowed(self, side: SideType, blocked_sides: Optional[Set[SideType]]) -> bool:
+        if blocked_sides and side in blocked_sides:
+            return False
+        return self.passport.sides.allows_long if side == "LONG" else self.passport.sides.allows_short
 
     def evaluate(
         self,
         state: SymbolMarketState,
         now_ms: int,
+        *,
+        blocked_sides: Optional[Set[SideType]] = None,
     ) -> Tuple[Optional[CascadeSignal], str]:
         sym = state.symbol
-        cd_until = self._cooldown_until_ms.get(sym)
-        if cd_until is not None and now_ms < cd_until:
-            return None, "COOLDOWN"
-
         if state.depth is None or state.spot_tick is None:
             return None, "NO_BOOK_OR_SPOT"
 
         oracle_age = state.get_oracle_age_ms(now_ms)
         if oracle_age is None or oracle_age > self.passport.windows_ms.max_oracle_desync_ms:
-            self._armed.pop(sym, None)
+            self.clear_armed(sym)
             return None, "ORACLE_DESYNC"
 
         if not state.is_warmed_up(now_ms):
             return None, "NOT_WARMED_UP"
 
-        if sym in self._armed:
-            return self._evaluate_exhaustion(state, self._armed[sym], now_ms)
+        # 1. Evaluate any armed side(s) first
+        last_reason: Optional[str] = None
+        for side in ("LONG", "SHORT"):
+            key: PositionKey = (sym, side)  # type: ignore[assignment]
+            ctx = self._armed.get(key)
+            if ctx is None:
+                continue
+            if not self._is_side_allowed(side, blocked_sides):  # type: ignore[arg-type]
+                self._armed.pop(key, None)
+                continue
+            sig, reason = self._evaluate_exhaustion(state, ctx, now_ms)
+            if sig is not None:
+                return sig, reason
+            last_reason = reason
 
-        return self._evaluate_arming(state, now_ms)
+        # 2. Evaluate fresh arming for an eligible non-armed side
+        sig_arm, arm_reason = self._evaluate_arming(state, now_ms, blocked_sides=blocked_sides)
+        if arm_reason.startswith("ARMED_") or last_reason is None:
+            return sig_arm, arm_reason
+        return None, last_reason
 
     def _evaluate_arming(
         self,
         state: SymbolMarketState,
         now_ms: int,
+        *,
+        blocked_sides: Optional[Set[SideType]] = None,
     ) -> Tuple[Optional[CascadeSignal], str]:
         arm = self.passport.arming
         perp_mid = state.get_perp_mid()
@@ -105,13 +138,24 @@ class CascadeClimaxDetector:
             return None, "SPOT_UNSTABLE_RUG_GUARD"
 
         candidate_side: Optional[SideType] = None
-        if basis <= -arm.min_basis_divergence_ratio and self.passport.sides.allow_long:
+        if basis <= -arm.min_basis_divergence_ratio:
             candidate_side = "LONG"
-        elif basis >= arm.min_basis_divergence_ratio and self.passport.sides.allow_short:
+        elif basis >= arm.min_basis_divergence_ratio:
             candidate_side = "SHORT"
 
         if candidate_side is None:
             return None, "BASIS_TOO_SMALL"
+
+        if not self._is_side_allowed(candidate_side, blocked_sides):
+            return None, f"SIDE_DISABLED_{candidate_side}"
+
+        key: PositionKey = (state.symbol, candidate_side)
+        if key in self._armed:
+            return None, f"ALREADY_ARMED_{candidate_side}"
+
+        cd_until = self._cooldown_until_ms.get(key)
+        if cd_until is not None and now_ms < cd_until:
+            return None, "COOLDOWN"
 
         vwap_dev = (perp_mid - vwap) / vwap
         if candidate_side == "LONG" and vwap_dev > -arm.min_vwap_deviation_ratio:
@@ -137,7 +181,7 @@ class CascadeClimaxDetector:
             state.get_decel_usd_per_sec(now_ms, candidate_side),
         )
         extreme_px = state.last_trade_price if state.last_trade_price is not None else perp_mid
-        self._armed[state.symbol] = ArmingContext(
+        self._armed[key] = ArmingContext(
             side=candidate_side,
             armed_ts_ms=now_ms,
             expires_ts_ms=now_ms + self.passport.windows_ms.arm_ttl_ms,
@@ -156,9 +200,9 @@ class CascadeClimaxDetector:
         ctx: ArmingContext,
         now_ms: int,
     ) -> Tuple[Optional[CascadeSignal], str]:
-        sym = state.symbol
+        key: PositionKey = (state.symbol, ctx.side)
         if now_ms > ctx.expires_ts_ms:
-            self._armed.pop(sym, None)
+            self._armed.pop(key, None)
             return None, "ARM_EXPIRED"
 
         exh = self.passport.exhaustion
@@ -177,7 +221,7 @@ class CascadeClimaxDetector:
 
         spot_move = state.get_spot_move_ratio()
         if spot_move is not None and abs(spot_move) > arm.max_spot_move_ratio:
-            self._armed.pop(sym, None)
+            self._armed.pop(key, None)
             return None, "SPOT_UNSTABLE_RUG_GUARD"
 
         cur_px = state.last_trade_price if state.last_trade_price is not None else perp_mid
@@ -202,7 +246,7 @@ class CascadeClimaxDetector:
         if rebound_ratio < exh.min_rebound_from_extreme_ratio:
             return None, "REBOUND_WAIT"
         if rebound_ratio > exh.max_rebound_from_extreme_ratio:
-            self._armed.pop(sym, None)
+            self._armed.pop(key, None)
             return None, "REBOUND_MISSED"
 
         bid_obi = (
@@ -217,9 +261,9 @@ class CascadeClimaxDetector:
             return None, "ADVERSE_OBI"
 
         vwap_dev = (perp_mid - vwap) / vwap
-        self._armed.pop(sym, None)
+        self._armed.pop(key, None)
         signal = CascadeSignal(
-            symbol=sym,
+            symbol=state.symbol,
             side=ctx.side,
             signal_ts_ms=now_ms,
             entry_ref_price=perp_mid,

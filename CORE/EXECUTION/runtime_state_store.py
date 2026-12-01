@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: CORE/EXECUTION/runtime_state_store.py
-# ROLE: Atomic per-symbol JSON runtime persistence, restart recovery, and backup export
+# ROLE: Atomic per-symbol Hedge JSON runtime persistence (LONG + SHORT blocks) and backup export
 # ============================================================
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
 from c_log import UnifiedLogger
-from CORE.models import OpenPosition
+from CORE.models import OpenPosition, PositionKey, SideType
 
 
 def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
@@ -24,12 +24,10 @@ def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
-def empty_symbol_runtime(symbol: str, slot_id: str) -> Dict[str, Any]:
+def _empty_leg_dict(side: SideType) -> Dict[str, Any]:
     return {
-        "symbol": symbol.upper().strip(),
-        "slot_id": str(slot_id),
         "in_position": False,
-        "side": None,
+        "side": side,
         "qty": None,
         "entry_price": None,
         "entry_ts_ms": None,
@@ -45,15 +43,13 @@ def empty_symbol_runtime(symbol: str, slot_id: str) -> Dict[str, Any]:
         "spot_price_at_entry": None,
         "vwap_at_entry": None,
         "peak_favorable_price": None,
-        "last_updated_ts_ms": int(time.time() * 1000),
     }
 
 
-def position_to_runtime_dict(pos: OpenPosition, slot_id: str, now_ms: Optional[int] = None) -> Dict[str, Any]:
-    ts = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+def _leg_to_dict(pos: Optional[OpenPosition], side: SideType) -> Dict[str, Any]:
+    if pos is None:
+        return _empty_leg_dict(side)
     return {
-        "symbol": pos.symbol.upper().strip(),
-        "slot_id": str(slot_id),
         "in_position": True,
         "side": pos.side,
         "qty": float(pos.qty),
@@ -71,14 +67,40 @@ def position_to_runtime_dict(pos: OpenPosition, slot_id: str, now_ms: Optional[i
         "spot_price_at_entry": float(pos.spot_price_at_entry),
         "vwap_at_entry": float(pos.vwap_at_entry),
         "peak_favorable_price": float(pos.peak_favorable_price),
-        "last_updated_ts_ms": ts,
     }
+
+
+def _dict_to_leg(symbol: str, side: SideType, data: Dict[str, Any]) -> Optional[OpenPosition]:
+    if not bool(data["in_position"]):
+        return None
+    qty = float(data["qty"])
+    if qty <= 0.0:
+        return None
+    return OpenPosition(
+        symbol=symbol,
+        side=side,
+        qty=qty,
+        entry_price=float(data["entry_price"]),
+        entry_ts_ms=int(data["entry_ts_ms"]),
+        margin_usd=float(data["margin_usd"]),
+        leverage=int(data["leverage"]),
+        liquidation_price=float(data["liquidation_price"]),
+        stop_loss=float(data["stop_loss"]) if data["stop_loss"] is not None else None,
+        take_profit=float(data["take_profit"]) if data["take_profit"] is not None else None,
+        breakeven_activated=bool(data["breakeven_activated"]),
+        entry_fee_usd=float(data["entry_fee_usd"]),
+        entry_order_type=data["entry_order_type"],
+        extreme_price=float(data["extreme_price"]),
+        spot_price_at_entry=float(data["spot_price_at_entry"]),
+        vwap_at_entry=float(data["vwap_at_entry"]),
+        peak_favorable_price=float(data["peak_favorable_price"]),
+    )
 
 
 class RuntimeStateStore:
     """
-    Per-symbol atomic runtime state store (CFG/runtime/<slot_id>/<sym>.json + _slot_state.json).
-    Adapted from HRON_3 / MarioBot for transparent inspection, restart survival, and TG backups.
+    Per-symbol Hedge atomic runtime store (CFG/runtime/<slot_id>/<sym>.json with LONG & SHORT blocks).
+    Survives restarts for simultaneous LONG + SHORT hedged positions and exports JSON backups.
     """
 
     def __init__(self, runtime_dir: Path):
@@ -128,8 +150,8 @@ class RuntimeStateStore:
         }
         atomic_write_json(self.slot_meta_path(slot_id), payload)
 
-    def load_slot_positions(self, slot_id: str, symbols: Iterable[str]) -> Dict[str, OpenPosition]:
-        out: Dict[str, OpenPosition] = {}
+    def load_slot_positions(self, slot_id: str, symbols: Iterable[str]) -> Dict[PositionKey, OpenPosition]:
+        out: Dict[PositionKey, OpenPosition] = {}
         slot_path = self.slot_dir(slot_id)
         candidates = {s.upper().strip() for s in symbols}
         if slot_path.exists():
@@ -143,45 +165,32 @@ class RuntimeStateStore:
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                if not bool(data["in_position"]):
-                    continue
-                qty = float(data["qty"])
-                if qty <= 0.0:
-                    continue
-                side = str(data["side"]).upper()
-                if side not in ("LONG", "SHORT"):
-                    raise ValueError(f"Invalid side: {side}")
-                out[sym] = OpenPosition(
-                    symbol=sym,
-                    side=side,  # type: ignore[arg-type]
-                    qty=qty,
-                    entry_price=float(data["entry_price"]),
-                    entry_ts_ms=int(data["entry_ts_ms"]),
-                    margin_usd=float(data["margin_usd"]),
-                    leverage=int(data["leverage"]),
-                    liquidation_price=float(data["liquidation_price"]),
-                    stop_loss=float(data["stop_loss"]) if data["stop_loss"] is not None else None,
-                    take_profit=float(data["take_profit"]) if data["take_profit"] is not None else None,
-                    breakeven_activated=bool(data["breakeven_activated"]),
-                    entry_fee_usd=float(data["entry_fee_usd"]),
-                    entry_order_type=data["entry_order_type"],
-                    extreme_price=float(data["extreme_price"]),
-                    spot_price_at_entry=float(data["spot_price_at_entry"]),
-                    vwap_at_entry=float(data["vwap_at_entry"]),
-                    peak_favorable_price=float(data["peak_favorable_price"]),
-                )
+                for side in ("LONG", "SHORT"):
+                    leg_raw = data[side]
+                    pos = _dict_to_leg(sym, side, leg_raw)  # type: ignore[arg-type]
+                    if pos is not None:
+                        out[(sym, side)] = pos  # type: ignore[index]
             except Exception as exc:
                 self.logger.warning(f"[{slot_id}] Corrupt runtime file {path.name} ({exc}); resetting")
-                atomic_write_json(path, empty_symbol_runtime(sym, slot_id))
+                self.save_symbol_sides(slot_id, sym, None, None)
         return out
 
-    def save_symbol_position(self, slot_id: str, symbol: str, pos: Optional[OpenPosition]) -> None:
+    def save_symbol_sides(
+        self,
+        slot_id: str,
+        symbol: str,
+        long_pos: Optional[OpenPosition],
+        short_pos: Optional[OpenPosition],
+    ) -> None:
         sym = symbol.upper().strip()
-        path = self.symbol_path(slot_id, sym)
-        if pos is None:
-            atomic_write_json(path, empty_symbol_runtime(sym, slot_id))
-        else:
-            atomic_write_json(path, position_to_runtime_dict(pos, slot_id))
+        payload = {
+            "symbol": sym,
+            "slot_id": str(slot_id),
+            "LONG": _leg_to_dict(long_pos, "LONG"),
+            "SHORT": _leg_to_dict(short_pos, "SHORT"),
+            "last_updated_ts_ms": int(time.time() * 1000),
+        }
+        atomic_write_json(self.symbol_path(slot_id, sym), payload)
 
     def export_backup(self, output_dir: Optional[Path] = None) -> Path:
         target_dir = Path(output_dir) if output_dir is not None else (self.runtime_dir / "_backups")

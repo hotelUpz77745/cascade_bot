@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: CORE/orchestrator.py
-# ROLE: Main BotOrchestrator wiring Binance streams, ClimaxDetector, Brokers, Analytics, and Telegram
+# ROLE: Main BotOrchestrator wiring Hedge streams, ClimaxDetector, Anti-Delisting, Discovery cache, and TG
 # ============================================================
 
 from __future__ import annotations
@@ -10,10 +10,11 @@ import contextlib
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 from ANALYTICS.cascade_recorder import CascadeEventRecorder
 from ANALYTICS.live_analytics import LiveAnalyticsManager
+from API.BINANCE.cms_client import BinanceCmsNewsClient
 from API.BINANCE.discovery import BinanceUniverseDiscovery
 from API.BINANCE.public import BinancePublicClient
 from API.BINANCE.rest_client import BinanceFuturesRestClient
@@ -28,6 +29,7 @@ from CORE.EXECUTION.paper_broker import PaperExecutionBroker
 from CORE.EXECUTION.prod_broker import ProdExecutionBroker
 from CORE.EXECUTION.runtime_state_store import RuntimeStateStore
 from CORE.models import AggTrade, DepthSnapshot, LiquidationEvent, SpotTick, SymbolSpec
+from CORE.SERVICES.delisting_detector import CascadeDelistingDetector, DelistingDetectorConfig
 from CORE.SIGNAL.climax_detector import CascadeClimaxDetector
 from CORE.SIGNAL.market_state import SymbolMarketState
 from TG.tg_adapter import TelegramAdapter
@@ -50,14 +52,17 @@ class StrategySlot:
 
 class BotOrchestrator:
     """
-    Top-level coordinator for CascadeClimaxBot (supports PAPER and PROD seamlessly).
-    Exposes deterministic handle_* methods for unit/integration testing without live sockets.
+    Top-level coordinator for CascadeClimaxBot (HEDGE-native, PAPER & PROD):
+    - integrates cached Futures∩Spot discovery with Active-Trade Protection across cache rollovers;
+    - runs dual-contour anti-delisting guard (exchangeInfo + Binance CMS News);
+    - exposes deterministic handle_* methods for full offline integration testing.
     """
 
     def __init__(
         self,
         app_cfg: Dict[str, Any],
         *,
+        state_root: Path,
         strategies_dir: Path,
         runtime_dir: Path,
         analytics_dir: Path,
@@ -69,6 +74,7 @@ class BotOrchestrator:
         tg_chat_override: Optional[str] = None,
     ):
         self.app_cfg = app_cfg
+        self.state_root = Path(state_root)
         self.strategies_dir = Path(strategies_dir)
         self.runtime_dir = Path(runtime_dir)
         self.analytics_dir = Path(analytics_dir)
@@ -84,6 +90,7 @@ class BotOrchestrator:
 
         self.binance_cfg: Dict[str, Any] = app_cfg["binance"]
         self.discovery_cfg: Dict[str, Any] = app_cfg["discovery"]
+        self.delisting_cfg: DelistingDetectorConfig = DelistingDetectorConfig.from_dict(app_cfg["delisting_detector"])
         self.analytics_cfg: Dict[str, Any] = app_cfg["analytics"]
         self.tg_cfg: Dict[str, Any] = app_cfg["telegram"]
 
@@ -95,6 +102,14 @@ class BotOrchestrator:
             discovery_cfg=self.discovery_cfg,
             binance_cfg=self.binance_cfg,
             cache_dir=self.cache_dir,
+            state_root=self.state_root,
+        )
+        self.cms_client = BinanceCmsNewsClient(self.delisting_cfg.cms_base_url)
+        self.delisting_detector = CascadeDelistingDetector(
+            cfg=self.delisting_cfg,
+            orchestrator=self,
+            instruments_fetcher=self.public_client.get_futures_exchange_info,
+            cms_client=self.cms_client,
         )
         self.rest_client: Optional[BinanceFuturesRestClient] = (
             BinanceFuturesRestClient(self.binance_cfg, api_key=api_key, api_secret=api_secret)
@@ -129,6 +144,9 @@ class BotOrchestrator:
         )
 
         self.symbols: List[str] = []
+        self.entry_eligible_symbols: Set[str] = set()
+        self.delisting_warned_symbols: Set[str] = set()
+        self.delisted_blacklist: Set[str] = set()
         self.specs: Dict[str, SymbolSpec] = {}
         self.slots: List[StrategySlot] = []
         self._bg_tasks: List[asyncio.Task[Any]] = []
@@ -141,7 +159,7 @@ class BotOrchestrator:
 
         self._build_slots()
 
-    def _schedule_alert(self, html_text: str) -> None:
+    def dispatch_tg_alert(self, html_text: str) -> None:
         if self.tg_adapter is None:
             return
         try:
@@ -189,7 +207,7 @@ class BotOrchestrator:
                     exit_engine=exit_engine,
                     runtime_store=self.runtime_store,
                     analytics=analytics,
-                    on_trade_event=self._schedule_alert,
+                    on_trade_event=self.dispatch_tg_alert,
                 )
             else:
                 broker = PaperExecutionBroker(
@@ -198,7 +216,7 @@ class BotOrchestrator:
                     exit_engine=exit_engine,
                     runtime_store=self.runtime_store,
                     analytics=analytics,
-                    on_trade_event=self._schedule_alert,
+                    on_trade_event=self.dispatch_tg_alert,
                 )
 
             self.slots.append(
@@ -225,22 +243,88 @@ class BotOrchestrator:
         self.is_paused = False
         self.logger.info("[ORCH] Trading RESUMED")
 
-    def initialize_universe(self, symbols: Sequence[str], specs: Dict[str, SymbolSpec]) -> None:
-        """Binds discovered symbols and specs into all strategy slots and restores runtime state."""
-        self.symbols = [s.upper().strip() for s in symbols]
-        self.specs = dict(specs)
+    def get_active_pool_symbols(self) -> Set[str]:
+        pool: Set[str] = set(self.symbols)
         for slot in self.slots:
-            slot_syms = slot.slot_cfg.symbols if slot.slot_cfg.symbols else self.symbols
-            slot.market_states = {
-                sym: SymbolMarketState(sym, slot.passport.windows_ms) for sym in slot_syms
-            }
+            pool.update(slot.broker.get_active_symbols())
+        return pool
+
+    def _collect_all_in_flight_symbols(self) -> Set[str]:
+        in_flight: Set[str] = set()
+        for slot in self.slots:
+            in_flight.update(slot.broker.get_active_symbols())
+        return in_flight
+
+    def initialize_universe(self, symbols: Sequence[str], specs: Dict[str, SymbolSpec]) -> None:
+        """Restores open positions first, then binds universe WITH Active-Trade Protection."""
+        self.specs.update(specs)
+        for slot in self.slots:
+            slot_syms = slot.slot_cfg.symbols if slot.slot_cfg.symbols else list(symbols)
             slot.broker.restore_and_sync(slot_syms)
+
+        self.apply_universe_refresh(symbols, specs)
+
+    def apply_universe_refresh(self, new_eligible_symbols: Sequence[str], specs: Dict[str, SymbolSpec]) -> Set[str]:
+        """
+        Refreshes entry-eligible universe while strictly keeping any symbol with an open
+        position/pending order in monitored streams & market_states until it closes cleanly.
+        Returns set of newly added monitored symbols.
+        """
+        self.specs.update(specs)
+        in_flight = self._collect_all_in_flight_symbols()
+        eligible_set, monitored = BinanceUniverseDiscovery.merge_with_retained_active(
+            eligible_symbols=new_eligible_symbols,
+            active_position_symbols=in_flight,
+            hard_blocked_symbols=self.delisted_blacklist,
+        )
+        prev_monitored = set(self.symbols)
+        self.entry_eligible_symbols = eligible_set - self.delisting_warned_symbols
+        self.symbols = monitored
+        retained = [s for s in monitored if s not in eligible_set]
+        if retained:
+            self.logger.info(f"[UNIVERSE] Retained active in-flight symbols outside refreshed cache: {retained}")
+
+        for slot in self.slots:
+            slot_eligible = set(slot.slot_cfg.symbols) if slot.slot_cfg.symbols else eligible_set
+            slot_monitored = (slot_eligible | slot.broker.get_active_symbols()) - self.delisted_blacklist
+            for sym in slot_monitored:
+                if sym not in slot.market_states:
+                    slot.market_states[sym] = SymbolMarketState(sym, slot.passport.windows_ms)
             slot.analytics.update_open_positions(
                 slot.broker.get_all_open_positions(),
                 slot.broker.get_last_prices(),
                 slot.broker.get_equity_usd(),
             )
             slot.analytics.flush()
+
+        return set(monitored) - prev_monitored
+
+    def warn_delisting_symbol(self, symbol: str) -> None:
+        sym = symbol.upper().strip()
+        self.delisting_warned_symbols.add(sym)
+        self.entry_eligible_symbols.discard(sym)
+        for slot in self.slots:
+            slot.detector.clear_armed(sym)
+
+    async def emergency_delist_symbol(self, symbol: str, reason: str = "DELISTING") -> Dict[str, Any]:
+        """Phase 2 Anti-Delisting: cancels pending orders, closes all LONG/SHORT legs, and purges cache."""
+        sym = symbol.upper().strip()
+        self.delisted_blacklist.add(sym)
+        self.delisting_warned_symbols.discard(sym)
+        self.entry_eligible_symbols.discard(sym)
+        self.symbols = [s for s in self.symbols if s != sym]
+        self.discovery.remove_symbol_from_cache(sym)
+
+        now_ms = int(time.time() * 1000)
+        closed_positions = 0
+        canceled_orders = 0
+        for slot in self.slots:
+            slot.detector.set_symbol_cooldown(sym, now_ms)
+            canceled_orders += await slot.broker.cancel_pending_orders_for_symbol(sym)
+            closed_trades = await slot.broker.close_all_sides(sym, reason=reason, now_ms=now_ms)
+            closed_positions += len(closed_trades)
+
+        return {"symbol": sym, "closed_positions": closed_positions, "canceled_orders": canceled_orders}
 
     async def handle_depth(self, snap: DepthSnapshot) -> None:
         for slot in self.slots:
@@ -262,18 +346,29 @@ class BotOrchestrator:
                 st.on_liquidation(event)
 
     async def handle_agg_trade(self, trade: AggTrade) -> None:
+        sym = trade.symbol
+        can_enter_sym = (
+            (not self.is_paused)
+            and (sym in self.entry_eligible_symbols)
+            and (sym not in self.delisted_blacklist)
+            and (sym not in self.delisting_warned_symbols)
+        )
         for slot in self.slots:
-            st = slot.market_states.get(trade.symbol)
+            st = slot.market_states.get(sym)
             if st is None:
                 continue
             st.on_agg_trade(trade)
             slot.broker.on_agg_trade(trade)
-            if self.is_paused:
+            if not can_enter_sym:
                 continue
-            if slot.broker.has_open_position(trade.symbol) or slot.broker.has_pending_order(trade.symbol):
+            if slot.slot_cfg.symbols and sym not in slot.slot_cfg.symbols:
                 continue
 
-            signal, reason = slot.detector.evaluate(st, trade.event_time_ms)
+            blocked_sides = slot.broker.get_blocked_sides(sym)
+            if len(blocked_sides) >= 2:
+                continue
+
+            signal, _reason = slot.detector.evaluate(st, trade.event_time_ms, blocked_sides=blocked_sides)
             if signal is None:
                 continue
 
@@ -281,22 +376,37 @@ class BotOrchestrator:
             plan = slot.exit_engine.build_entry_plan(signal, st.depth, spec, slot.slot_cfg)
             if plan is None:
                 slot.recorder.register_signal(signal, "PLAN_REJECTED")
-                slot.detector.set_cooldown(signal.symbol, trade.event_time_ms)
+                slot.detector.set_cooldown(signal.symbol, signal.side, trade.event_time_ms)
                 continue
 
             ok, status = await slot.broker.submit_entry(plan, st.depth)
             slot.recorder.register_signal(signal, status)
             if not ok:
-                slot.detector.set_cooldown(signal.symbol, trade.event_time_ms)
+                slot.detector.set_cooldown(signal.symbol, signal.side, trade.event_time_ms)
 
     async def run_maintenance_step(self, now_ms: int) -> None:
         for slot in self.slots:
             expired, closed = await slot.broker.evaluate_maintenance(now_ms)
             for order in expired:
-                slot.detector.set_cooldown(order.symbol, now_ms)
+                slot.detector.set_cooldown(order.symbol, order.side, now_ms)
             for trade in closed:
-                slot.detector.set_cooldown(trade.symbol, now_ms)
+                slot.detector.set_cooldown(trade.symbol, trade.side, now_ms)
             slot.recorder.update(slot.broker.get_last_prices(), now_ms)
+
+    async def _restart_streams(self) -> None:
+        for stream in (self._depth_stream, self._agg_stream, self._liq_stream, self._spot_stream):
+            if stream is not None:
+                await stream.aclose()
+        if not self.symbols:
+            return
+        self._depth_stream = FuturesDepthStream(self.symbols, self.binance_cfg)
+        self._agg_stream = FuturesAggTradeStream(self.symbols, self.binance_cfg)
+        self._liq_stream = FuturesLiquidationStream(self.symbols, self.binance_cfg)
+        self._spot_stream = SpotOracleStream(self.symbols, self.binance_cfg)
+        self._depth_stream.start(self.handle_depth)
+        self._agg_stream.start(self.handle_agg_trade)
+        self._liq_stream.start(self.handle_liquidation)
+        self._spot_stream.start(self.handle_spot_tick)
 
     async def _game_loop(self) -> None:
         last_sync = time.monotonic()
@@ -319,6 +429,30 @@ class BotOrchestrator:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.game_loop_interval_sec)
 
+    async def _universe_refresh_loop(self) -> None:
+        interval = float(self.discovery_cfg["refresh_check_interval_sec"])
+        while not self._stop_event.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+            if self._stop_event.is_set():
+                break
+            if not self.discovery.is_universe_cache_expired():
+                continue
+            try:
+                explicit = sorted({s for slot in self.slots for s in slot.slot_cfg.symbols})
+                syms, specs = await self.discovery.discover(
+                    explicit_symbols=explicit or None,
+                    exclude_extra=self.delisted_blacklist,
+                    force_refresh=True,
+                )
+                if syms:
+                    added = self.apply_universe_refresh(syms, specs)
+                    if added:
+                        self.logger.info(f"[UNIVERSE] Cache refreshed; restarting WS for {len(added)} new symbols")
+                        await self._restart_streams()
+            except Exception as exc:
+                self.logger.warning(f"[UNIVERSE] Periodic refresh error: {exc}")
+
     async def _heartbeat_loop(self) -> None:
         if self.tg_adapter is None:
             return
@@ -329,9 +463,9 @@ class BotOrchestrator:
             eq = slot.broker.get_equity_usd()
             open_cnt = slot.broker.open_positions_count()
             status_str = (
-                f"Mode: <code>{self.mode}</code> | "
+                f"Mode: <code>{self.mode}</code> (HEDGE/{slot.passport.sides.mode}) | "
                 f"{'⏸️ PAUSED' if self.is_paused else '▶️ RUNNING'} | "
-                f"Eq: <b>${eq:,.2f}</b> | Open: <b>{open_cnt}</b> | Syms: <code>{len(self.symbols)}</code>"
+                f"Eq: <b>${eq:,.2f}</b> | Open legs: <b>{open_cnt}</b> | Syms: <code>{len(self.symbols)}</code>"
             )
             await self.tg_adapter.send_or_update_heartbeat(self.bot_name, hb_autodelete, status_str)
             with contextlib.suppress(asyncio.TimeoutError):
@@ -340,22 +474,18 @@ class BotOrchestrator:
     async def start(self) -> None:
         self._stop_event.clear()
         explicit = sorted({s for slot in self.slots for s in slot.slot_cfg.symbols})
-        symbols, specs = await self.discovery.discover(explicit_symbols=explicit or None)
+        symbols, specs = await self.discovery.discover(
+            explicit_symbols=explicit or None,
+            exclude_extra=self.delisted_blacklist,
+        )
         if not symbols:
             raise RuntimeError("Universe discovery returned 0 tradable Futures ∩ Spot symbols")
         self.initialize_universe(symbols, specs)
+        await self._restart_streams()
 
-        self._depth_stream = FuturesDepthStream(self.symbols, self.binance_cfg)
-        self._agg_stream = FuturesAggTradeStream(self.symbols, self.binance_cfg)
-        self._liq_stream = FuturesLiquidationStream(self.symbols, self.binance_cfg)
-        self._spot_stream = SpotOracleStream(self.symbols, self.binance_cfg)
-
-        self._depth_stream.start(self.handle_depth)
-        self._agg_stream.start(self.handle_agg_trade)
-        self._liq_stream.start(self.handle_liquidation)
-        self._spot_stream.start(self.handle_spot_tick)
-
+        self.delisting_detector.start()
         self._bg_tasks.append(asyncio.create_task(self._game_loop()))
+        self._bg_tasks.append(asyncio.create_task(self._universe_refresh_loop()))
         if self.tg_adapter is not None:
             self._bg_tasks.append(asyncio.create_task(self._heartbeat_loop()))
         if self.tg_receiver is not None:
@@ -368,6 +498,7 @@ class BotOrchestrator:
 
     async def stop(self) -> None:
         self._stop_event.set()
+        await self.delisting_detector.stop()
         for task in list(self._bg_tasks):
             task.cancel()
         if self._bg_tasks:
