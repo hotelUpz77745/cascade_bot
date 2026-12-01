@@ -71,3 +71,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+# source C:/Users/User/Desktop/My_Pro/HP_EliteBook_735_old/WORKSPACE/COMMON/.ssh-autostart.sh
