@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: API/BINANCE/rest_client.py
-# ROLE: Signed Binance USD-M Futures REST client (HMAC-SHA256, ISOLATED margin, dry_run guard)
+# ROLE: Signed Binance USD-M Futures REST client (HEDGE mode, ISOLATED margin, dry_run guard)
 # ============================================================
 
 from __future__ import annotations
@@ -22,9 +22,9 @@ from CORE.models import SymbolSpec
 
 class BinanceFuturesRestClient:
     """
-    Production-ready signed Binance USD-M Futures REST client:
+    Production-ready signed Binance USD-M Futures REST client (a priori HEDGE mode):
     - HMAC-SHA256 signing + recvWindow;
-    - rate-limited persistent aiohttp session;
+    - enforces dualSidePosition=true (HEDGE mode) and sends positionSide=LONG|SHORT (never reduceOnly);
     - directional tick/lot quantization (ROUND_CEILING for BUY, ROUND_FLOOR for SELL/QTY);
     - explicit dry_run safety lock preventing accidental live orders.
     """
@@ -36,6 +36,7 @@ class BinanceFuturesRestClient:
         api_secret: Optional[str],
     ):
         self.base_url: str = str(binance_cfg["futures_rest_url"]).rstrip("/")
+        self.position_mode: str = str(binance_cfg["position_mode"]).upper().strip()
         self.req_timeout_sec: float = float(binance_cfg["req_timeout_sec"])
         self.api_rate_limit_sec: float = float(binance_cfg["api_rate_limit_sec"])
         self.recv_window_ms: int = int(binance_cfg["recv_window_ms"])
@@ -130,6 +131,18 @@ class BinanceFuturesRestClient:
         except Exception as exc:
             return APIResponse(success=False, error_code=-1, error_msg=str(exc), meta={"path": path})
 
+    async def set_position_mode_hedge(self) -> APIResponse:
+        """Enables Binance Futures HEDGE (dual-side) position mode on the account."""
+        params = {"dualSidePosition": "true"}
+        if self.dry_run:
+            self.logger.info(f"[DRY_RUN] set_position_mode_hedge {params}")
+            return APIResponse(success=True, data={"msg": "DRY_RUN_HEDGE_OK"})
+        res = await self._signed_request("POST", "/fapi/v1/positionSide/dual", params)
+        # -4059 = No need to change position side (already in Hedge Mode)
+        if not res.success and res.error_code == -4059:
+            return APIResponse(success=True, data={"msg": "ALREADY_HEDGE"})
+        return res
+
     async def set_isolated_margin(self, symbol: str) -> APIResponse:
         params = {"symbol": symbol.upper(), "marginType": "ISOLATED"}
         if self.dry_run:
@@ -152,18 +165,26 @@ class BinanceFuturesRestClient:
         self,
         symbol: str,
         order_side: str,
+        position_side: str,
         order_type: str,
         qty: float,
         price: Optional[float] = None,
-        reduce_only: bool = False,
     ) -> APIResponse:
+        """
+        Places a Hedge-Mode order (positionSide='LONG'|'SHORT').
+        Note: Binance strictly forbids reduceOnly in Hedge Mode (-1106), so positionSide
+        together with order_side uniquely determines open vs close.
+        """
+        pos_side_u = position_side.upper().strip()
+        if pos_side_u not in ("LONG", "SHORT"):
+            return APIResponse(success=False, error_code=-1, error_msg=f"INVALID_POSITION_SIDE:{pos_side_u}")
+
         params: Dict[str, Any] = {
             "symbol": symbol.upper(),
             "side": order_side.upper(),
+            "positionSide": pos_side_u,
             "quantity": f"{qty:.12f}".rstrip("0").rstrip("."),
         }
-        if reduce_only:
-            params["reduceOnly"] = "true"
 
         ot_u = order_type.upper()
         if ot_u == "MARKET":
@@ -190,6 +211,7 @@ class BinanceFuturesRestClient:
                 data={
                     "orderId": int(time.time() * 1000),
                     "symbol": symbol.upper(),
+                    "positionSide": pos_side_u,
                     "status": "FILLED" if ot_u in ("MARKET", "LIMIT_IOC") else "NEW",
                     "executedQty": str(qty) if ot_u in ("MARKET", "LIMIT_IOC") else "0",
                     "avgPrice": str(price if price is not None else 0.0),
