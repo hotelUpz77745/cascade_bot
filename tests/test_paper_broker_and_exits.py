@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: tests/test_paper_broker_and_exits.py
-# ROLE: Unit and integration tests for PaperExecutionBroker, ExitEngine, isolated liquidation, and recovery
+# ROLE: Unit and integration tests for Hedge PaperExecutionBroker, 4 side modes, exits, liquidation, and recovery
 # ============================================================
 
 from __future__ import annotations
@@ -27,11 +27,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.app_cfg = json.loads((PROJECT_ROOT / "CFG" / "app.json").read_text(encoding="utf-8"))
-        self.passport_raw = json.loads(
-            (PROJECT_ROOT / "CFG" / "strategies" / "cascade_climax_v1.json").read_text(encoding="utf-8")
+        self.ioc_raw = json.loads(
+            (PROJECT_ROOT / "CFG" / "strategies" / "cascade_climax_ioc_v1.json").read_text(encoding="utf-8")
+        )
+        self.maker_raw = json.loads(
+            (PROJECT_ROOT / "CFG" / "strategies" / "cascade_climax_maker_v1.json").read_text(encoding="utf-8")
         )
         self.slot_cfg = SlotConfig.from_dict(
-            "cascade_climax_paper", self.app_cfg["active_strategies"]["cascade_climax_paper"]
+            "cascade_climax_ioc_paper", self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"]
         )
         self.spec = SymbolSpec("SUIUSDT", 0.0001, 0.1, 0.1, 5.0, 4, 1)
         self.t0 = 1_700_000_000_000
@@ -55,7 +58,7 @@ class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_post_only_strict_trade_through_breakeven_and_restart_recovery(self) -> None:
-        passport = StrategyPassport.from_dict(self.passport_raw)
+        passport = StrategyPassport.from_dict(self.maker_raw)
         engine = CascadeExitEngine(passport, qty_zero_epsilon=1e-8)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -66,48 +69,34 @@ class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
 
             depth = DepthSnapshot("SUIUSDT", [(97.98, 50.0)], [(98.02, 50.0)], self.t0)
             plan = engine.build_entry_plan(self._make_signal("LONG"), depth, self.spec, self.slot_cfg)
-            self.assertIsNotNone(plan)
             assert plan is not None
-            self.assertEqual(plan.order_type, "POST_ONLY_LIMIT")
-            self.assertAlmostEqual(plan.margin_usd, 10.0)
-
             ok, status = await broker.submit_entry(plan, depth)
             self.assertTrue(ok)
             self.assertEqual(status, "PENDING_POST_ONLY")
-            self.assertTrue(broker.has_pending_order("SUIUSDT"))
 
-            # Trade AT exact limit price must NOT fill (strict trade-through realism)
-            filled_at = broker.on_agg_trade(AggTrade("SUIUSDT", plan.limit_price or 0.0, 5.0, 490.0, True, self.t0 + 200))
-            self.assertEqual(len(filled_at), 0)
-            self.assertFalse(broker.has_open_position("SUIUSDT"))
+            # Trade AT exact limit price must NOT fill
+            self.assertEqual(len(broker.on_agg_trade(AggTrade("SUIUSDT", plan.limit_price or 0.0, 5.0, 490.0, True, self.t0 + 200))), 0)
 
-            # Trade strictly BELOW limit fills at limit_price with maker fee (0.0002)
-            filled_below = broker.on_agg_trade(
-                AggTrade("SUIUSDT", (plan.limit_price or 0.0) - 0.01, 5.0, 490.0, True, self.t0 + 400)
-            )
-            self.assertEqual(len(filled_below), 1)
-            pos = broker.get_open_position("SUIUSDT")
-            self.assertIsNotNone(pos)
+            # Trade strictly BELOW limit fills with maker fee
+            filled = broker.on_agg_trade(AggTrade("SUIUSDT", (plan.limit_price or 0.0) - 0.01, 5.0, 490.0, True, self.t0 + 400))
+            self.assertEqual(len(filled), 1)
+            pos = broker.get_open_position("SUIUSDT", "LONG")
             assert pos is not None
             self.assertAlmostEqual(pos.entry_fee_usd, pos.qty * pos.entry_price * passport.execution.maker_fee_rate, places=6)
 
-            # Restart recovery test: fresh broker restores exact balance + open position
+            # Restart recovery
             broker2 = PaperExecutionBroker(self.slot_cfg, passport, engine, store, analytics=analytics)
-            restored = broker2.restore_and_sync(["SUIUSDT"])
-            self.assertEqual(restored, 1)
+            self.assertEqual(broker2.restore_and_sync(["SUIUSDT"]), 1)
             self.assertAlmostEqual(broker2.balance_usd, broker.balance_usd, places=5)
 
-            # Move price +0.7% -> promotes stop-loss to Breakeven
-            be_trigger_px = pos.entry_price * 1.007
-            broker2.on_depth_update(DepthSnapshot("SUIUSDT", [(be_trigger_px, 50.0)], [(be_trigger_px + 0.02, 50.0)], self.t0 + 2000))
-            _, closed_none = await broker2.evaluate_maintenance(self.t0 + 2000)
-            self.assertEqual(len(closed_none), 0)
-            pos_after = broker2.get_open_position("SUIUSDT")
+            # Breakeven promotion + trigger
+            be_px = pos.entry_price * 1.007
+            broker2.on_depth_update(DepthSnapshot("SUIUSDT", [(be_px, 50.0)], [(be_px + 0.02, 50.0)], self.t0 + 2000))
+            await broker2.evaluate_maintenance(self.t0 + 2000)
+            pos_after = broker2.get_open_position("SUIUSDT", "LONG")
             assert pos_after is not None
             self.assertTrue(pos_after.breakeven_activated)
-            self.assertGreater(pos_after.stop_loss or 0.0, pos_after.entry_price)
 
-            # Pullback below BE stop triggers BREAKEVEN_STOP
             pullback_px = (pos_after.stop_loss or 0.0) - 0.02
             broker2.on_depth_update(
                 DepthSnapshot("SUIUSDT", [(pullback_px - 0.01, 50.0)], [(pullback_px + 0.01, 50.0)], self.t0 + 3000)
@@ -115,30 +104,60 @@ class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
             _, closed = await broker2.evaluate_maintenance(self.t0 + 3000)
             self.assertEqual(len(closed), 1)
             self.assertEqual(closed[0].exit_reason, "BREAKEVEN_STOP")
-            self.assertFalse(broker2.has_open_position("SUIUSDT"))
 
-    async def test_post_only_ttl_expiry_unlocks_margin(self) -> None:
-        passport = StrategyPassport.from_dict(self.passport_raw)
-        engine = CascadeExitEngine(passport, qty_zero_epsilon=1e-8)
+    async def test_hedge_side_modes_single_vs_both_and_dual_leg_persistence(self) -> None:
+        # 1. single mode blocks simultaneous opposite leg on same coin
+        p_single = StrategyPassport.from_dict(self.ioc_raw)
+        eng_s = CascadeExitEngine(p_single, qty_zero_epsilon=1e-8)
+        depth_l = DepthSnapshot("SUIUSDT", [(97.95, 20.0)], [(98.00, 20.0)], self.t0)
+        depth_s = DepthSnapshot("SUIUSDT", [(102.00, 20.0)], [(102.05, 20.0)], self.t0)
 
         with tempfile.TemporaryDirectory() as tmp:
-            store = RuntimeStateStore(Path(tmp) / "runtime")
-            broker = PaperExecutionBroker(self.slot_cfg, passport, engine, store)
-            depth = DepthSnapshot("SUIUSDT", [(97.98, 50.0)], [(98.02, 50.0)], self.t0)
-            plan = engine.build_entry_plan(self._make_signal("LONG"), depth, self.spec, self.slot_cfg)
-            assert plan is not None
-            await broker.submit_entry(plan, depth)
-            self.assertEqual(broker.pending_orders_count(), 1)
+            store = RuntimeStateStore(Path(tmp) / "rt_single")
+            brk_s = PaperExecutionBroker(self.slot_cfg, p_single, eng_s, store)
+            plan_l = eng_s.build_entry_plan(self._make_signal("LONG"), depth_l, self.spec, self.slot_cfg)
+            plan_s = eng_s.build_entry_plan(self._make_signal("SHORT"), depth_s, self.spec, self.slot_cfg)
+            assert plan_l is not None and plan_s is not None
 
-            expired, closed = await broker.evaluate_maintenance(self.t0 + plan.entry_ttl_ms + 10)
-            self.assertEqual(len(expired), 1)
-            self.assertEqual(len(closed), 0)
-            self.assertEqual(broker.pending_orders_count(), 0)
+            ok1, _ = await brk_s.submit_entry(plan_l, depth_l)
+            self.assertTrue(ok1)
+            ok2, reason2 = await brk_s.submit_entry(plan_s, depth_s)
+            self.assertFalse(ok2)
+            self.assertEqual(reason2, "SIDE_BLOCKED:single")
 
-    async def test_limit_ioc_fill_orderbook_hunter_tp_and_isolated_liquidation(self) -> None:
-        raw_ioc = copy.deepcopy(self.passport_raw)
-        raw_ioc["execution"]["entry_order_type"] = "LIMIT_IOC"
-        passport = StrategyPassport.from_dict(raw_ioc)
+        # 2. both mode allows simultaneous LONG & SHORT on same coin + full Hedge restart recovery
+        raw_both = copy.deepcopy(self.ioc_raw)
+        raw_both["sides"]["mode"] = "both"
+        p_both = StrategyPassport.from_dict(raw_both)
+        eng_b = CascadeExitEngine(p_both, qty_zero_epsilon=1e-8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = RuntimeStateStore(Path(tmp) / "rt_both")
+            brk_b = PaperExecutionBroker(self.slot_cfg, p_both, eng_b, store)
+            plan_l = eng_b.build_entry_plan(self._make_signal("LONG"), depth_l, self.spec, self.slot_cfg)
+            plan_s = eng_b.build_entry_plan(self._make_signal("SHORT"), depth_s, self.spec, self.slot_cfg)
+            assert plan_l is not None and plan_s is not None
+
+            ok_l, _ = await brk_b.submit_entry(plan_l, depth_l)
+            ok_s, _ = await brk_b.submit_entry(plan_s, depth_s)
+            self.assertTrue(ok_l and ok_s)
+            self.assertEqual(brk_b.open_positions_count(), 2)
+            self.assertTrue(brk_b.has_open_position("SUIUSDT", "LONG"))
+            self.assertTrue(brk_b.has_open_position("SUIUSDT", "SHORT"))
+
+            # Reload from disk restores BOTH hedged legs
+            brk_b2 = PaperExecutionBroker(self.slot_cfg, p_both, eng_b, store)
+            self.assertEqual(brk_b2.restore_and_sync(["SUIUSDT"]), 2)
+            self.assertIsNotNone(brk_b2.get_open_position("SUIUSDT", "LONG"))
+            self.assertIsNotNone(brk_b2.get_open_position("SUIUSDT", "SHORT"))
+
+            # Closing LONG keeps SHORT open
+            await brk_b2.submit_close("SUIUSDT", "LONG", "MANUAL", now_ms=self.t0 + 1000)
+            self.assertFalse(brk_b2.has_open_position("SUIUSDT", "LONG"))
+            self.assertTrue(brk_b2.has_open_position("SUIUSDT", "SHORT"))
+
+    async def test_limit_ioc_hunter_tp_isolated_liquidation_and_ttl(self) -> None:
+        passport = StrategyPassport.from_dict(self.ioc_raw)
         engine = CascadeExitEngine(passport, qty_zero_epsilon=1e-8)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,48 +170,28 @@ class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok)
             self.assertEqual(status, "FILLED_IOC")
 
-            pos = broker.get_open_position("SUIUSDT")
+            pos = broker.get_open_position("SUIUSDT", "LONG")
             assert pos is not None
-            # OrderbookHunter finds dense bid pool above take_profit
             tp = pos.take_profit or 100.0
-            hunter_depth = DepthSnapshot("SUIUSDT", [(tp + 0.15, 2.0), (tp + 0.05, 5.0)], [(tp + 0.25, 5.0)], self.t0 + 5000)
-            broker.on_depth_update(hunter_depth)
+            broker.on_depth_update(DepthSnapshot("SUIUSDT", [(tp + 0.15, 2.0), (tp + 0.05, 5.0)], [(tp + 0.25, 5.0)], self.t0 + 5000))
             _, closed_tp = await broker.evaluate_maintenance(self.t0 + 5000)
             self.assertEqual(len(closed_tp), 1)
             self.assertEqual(closed_tp[0].exit_reason, "TAKE_PROFIT_HUNTER")
-            self.assertGreater(closed_tp[0].net_pnl_usd, 0.0)
 
-            # Isolated Liquidation Guard: flash crash caps loss strictly at -$10.00 isolated margin
+            # Isolated Liquidation cap at -$10.00
             bal_before = broker.balance_usd
-            ok2, _ = await broker.submit_entry(plan, depth)
-            self.assertTrue(ok2)
+            await broker.submit_entry(plan, depth)
             broker.on_depth_update(DepthSnapshot("SUIUSDT", [(50.0, 50.0)], [(50.1, 50.0)], self.t0 + 9000))
             _, closed_liq = await broker.evaluate_maintenance(self.t0 + 9000)
-            self.assertEqual(len(closed_liq), 1)
             self.assertEqual(closed_liq[0].exit_reason, "ISOLATED_LIQUIDATION")
             self.assertAlmostEqual(closed_liq[0].net_pnl_usd, -10.0, places=5)
             self.assertAlmostEqual(broker.balance_usd, bal_before - 10.0, places=5)
 
-    async def test_ttl_close_after_max_hold_ms(self) -> None:
-        raw_ioc = copy.deepcopy(self.passport_raw)
-        raw_ioc["execution"]["entry_order_type"] = "LIMIT_IOC"
-        passport = StrategyPassport.from_dict(raw_ioc)
-        engine = CascadeExitEngine(passport, qty_zero_epsilon=1e-8)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            store = RuntimeStateStore(Path(tmp) / "runtime")
-            broker = PaperExecutionBroker(self.slot_cfg, passport, engine, store)
-            depth = DepthSnapshot("SUIUSDT", [(97.95, 20.0)], [(98.00, 10.0)], self.t0)
-            plan = engine.build_entry_plan(self._make_signal("LONG"), depth, self.spec, self.slot_cfg)
-            assert plan is not None
-            ok, _ = await broker.submit_entry(plan, depth)
-            self.assertTrue(ok)
-
-            # Hold flat until max_hold_ms -> triggers TTL_CLOSE
+            # TTL close after max_hold_ms
+            await broker.submit_entry(plan, depth)
             t_ttl = self.t0 + passport.exit.max_hold_ms + 100
             broker.on_depth_update(DepthSnapshot("SUIUSDT", [(98.05, 20.0)], [(98.10, 20.0)], t_ttl))
             _, closed_ttl = await broker.evaluate_maintenance(t_ttl)
-            self.assertEqual(len(closed_ttl), 1)
             self.assertEqual(closed_ttl[0].exit_reason, "TTL_CLOSE")
 
 

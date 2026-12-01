@@ -49,15 +49,28 @@
 
 ## 3. Архитектурные варианты и принятые решения (ADR)
 
-### ADR-002: Режим входа (`POST_ONLY_LIMIT` vs `LIMIT_IOC`)
-- **Вариант A — `POST_ONLY_LIMIT` (рекомендован по умолчанию):** Вход лимиткой в стакан (maker fee `0.0002` = 0.02%) сразу после подтверждения замедления/отскока от экстремума с `entry_ttl_ms = 2500`. Плюсы: экономия ~0.06% на круге, защита от проскальзывания в пустом стакане. Минус: часть резких V-отскоков улетит без налива (проверяется в бумаге честно через trade-through).
-- **Вариант B — `LIMIT_IOC`:** Агрессивный заброс с `entry_slip_ratio = 0.0015` (taker fee `0.0005` = 0.05%). Плюс: высокий fill-rate на резких V-отскоках. Минус: выше издержки.
-- **Решение:** Поддержать оба режима в `PaperExecutionBroker` и `ProdExecutionBroker`, переключается одним параметром `entry.order_type` в паспорте стратегии (`CFG/strategies/cascade_climax_v1.json`).
+### ADR-002: Режим входа (`LIMIT_IOC` vs `POST_ONLY_LIMIT`) — решение Тим Лида
+- **Почему `LIMIT_IOC` включён по умолчанию в PAPER (`cascade_climax_ioc_paper: enabled=true`):** В бумажном режиме невозможно честно смоделировать FIFO-очередь мейкерского стакана (adverse queue selection). Консервативный `LIMIT_IOC` (прогон через Numba VWAP по реальным L2 уровням с дисконтом 30% + тейкер-комиссия `0.0005`) даёт нижнюю честную границу матожидания без иллюзий `PapperSpread`.
+- **Параллельный A/B-слот (`cascade_climax_maker_paper: enabled=false`):** `CFG/strategies/cascade_climax_maker_v1.json` (`POST_ONLY_LIMIT`, мейкер `0.0002`, строгая проверка пробоя ценой `aggTrade`) готов к включению одним флагом.
 
-### ADR-003: Входной барьер `!forceOrder@arr` (Квота Binance 1 снапшот/сек)
-- **Факт микроструктуры:** Binance троттлит публичный стрим `!forceOrder@arr` до **1 события ликвидации в секунду на символ** (отдаёт последнюю ликвидацию за секунду, а не все).
-- **Вариант A (жёсткий фильтр `min_liq_usd > 0`):** Пропустит часть каскадов, где серия мелких ликвидаций попала в 1-секундный бакет.
-- **Вариант B (гибрид — реализовано):** Первичный детектор — всплеск агрессивных продаж/покупок по `aggTrade` + разрыв базиса `Perp vs Spot` + отклонение от 3m VWAP. Параметр `min_liq_usd` задаётся в паспорте: если `null` (`None`) — ликвидации пишутся в телеметрию и усиливают оценку, но не блокируют; если число (например `5000.0`) — обязательное подтверждение по `!forceOrder@arr`.
+### ADR-003: Обязательность `!forceOrder@arr` (`min_liq_usd = 5000.0`)
+- По решению Тим Лида («надёжнее и безопасней») в обоих паспортах зафиксирован порог `min_liq_usd: 5000.0`, гарантирующий подтверждение реальных принудительных ликвидаций биржи, а не обычных маркет-продаж кита на новостях.
+
+### ADR-006: Биржевой и концептуальный HEDGE-режим + 4 режима сторон
+- Биржевой REST-клиент (`API/BINANCE/rest_client.py`) априори работает строго в **HEDGE Mode** (`dualSidePosition=true`, явный `positionSide="LONG"|"SHORT"`, без запрещённого `-1106` `reduceOnly`).
+- Внутренний учёт позиций, ордеров и `RuntimeStateStore` (блоки `"LONG"` и `"SHORT"` в каждом `CFG/runtime/<slot>/<sym>.json`) ведётся по ключу `(symbol, side)`.
+- Паспорт стратегии поддерживает переключатель `sides.mode`: `single` (по умолчанию: разрешены обе стороны, но одновременно по монете не более 1 ноги), `both` (одновременный хедж `LONG + SHORT` по одной монете), `long_only`, `short_only`.
+
+### ADR-007: Режимы вселенной монет (`volume_filter` >= \$20M vs `static_list` Топ-100) и защита активных сделок
+- Поддержаны два режима `discovery.mode`:
+  1. `volume_filter` (по умолчанию): пересечение `Futures ∩ Spot` с фильтром `min_daily_volume_usdt: 20_000_000` (как в Хроне) и персистентным кэшем `CACHE/filtered_symbols_cache.json` (`universe_cache_ttl_sec`: 1–7 суток, стартово 3 суток = `259200.0`).
+  2. `static_list`: статический пресет [CFG/top100_symbols.json](CFG/top100_symbols.json) (первая сотня альтов Binance).
+- **Инвариант Active-Trade Protection:** При истечении и пересборке кэша монета с открытой позицией или отложенным ордером **гарантированно остаётся в мониторинге WS-стримов и `ExitEngine`** до полного штатного закрытия (новые входы по выпавшей монете при этом запрещены).
+
+### ADR-008: Двуконтурная система антиделистинга (порт из `HRON_3` / `MarioBot`)
+- **Контур 1 (`exchangeInfo`):** статус вне `TRADING`/`PENDING_TRADING` → немедленная Фаза 2 (`HARD_CLOSE`); `deliveryDate` в горизонте 90 суток → Фаза 1 (`WARN` + блок новых входов), при `<= 4ч` (`hard_close_sec = 14400`) → Фаза 2 (`HARD_CLOSE`).
+- **Контур 2 (`API/BINANCE/cms_client.py`):** асинхронный парсинг каталога `161` Binance CMS → немедленная Фаза 2 (`NEWS_DELIST`).
+- Фаза 2 (`emergency_delist_symbol`) отменяет ордера, закрывает обе стороны `LONG`/`SHORT`, добавляет монету в чёрный список, удаляет её из `CACHE/filtered_symbols_cache.json` и шлёт алерт в Telegram.
 
 ### ADR-004: Изоляция Paper и Prod (`ExecutionBroker` ABC)
 - **Решение (по образцу `MarioBot` / `MarioPaper` и `HRON_3`):** Единый абстрактный контракт `CORE/EXECUTION/base_broker.py`:
@@ -105,6 +118,6 @@
 ## 6. Реестр технического долга (Backlog для фазы PROD)
 
 - [ ] **TD-01 (PROD User Data Stream):** При переходе в `mode = "PROD"` (`dry_run = false`) добавить `API/BINANCE/ws_user_stream.py` (`listenKey` keepalive каждые 30 мин) для мгновенного получения `ORDER_TRADE_UPDATE` / `ACCOUNT_UPDATE` вместо REST-поллинга статуса ордеров.
-- [ ] **TD-02 (Delisting Guard):** Портировать двуконтурный `DelistingDetector` из `HRON_3/cron3` (exchangeInfo + Binance CMS), чтобы бот никогда не ловил «каскад» на монете, уходящей в делистинг.
+- [x] **TD-02 (Delisting Guard):** Портирован двуконтурный `CascadeDelistingDetector` из `HRON_3` / `MarioBot` (`API/BINANCE/cms_client.py` + `CORE/SERVICES/delisting_detector.py`).
 - [ ] **TD-03 (Funding Rate Guard):** Добавить кеширование `markPrice` / `fundingRate` (`!markPrice@arr@1s`) для фильтрации экстремального фандинга перед входом в контртренд.
 - [ ] **TD-04 (2-Process IPC Upgrade):** При масштабировании выше 150+ символов или переходе в HFT-прод вынести WS-стримы в отдельный процесс-хаб (по схеме `ProdSpread/CORE/ipc_socket.py`).

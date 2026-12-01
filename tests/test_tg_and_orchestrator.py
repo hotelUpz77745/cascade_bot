@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: tests/test_tg_and_orchestrator.py
-# ROLE: Integration tests for Telegram layer (adapter, router, whitelist, logs) and end-to-end BotOrchestrator
+# ROLE: Integration tests for Telegram layer and end-to-end Hedge BotOrchestrator (LIMIT_IOC default)
 # ============================================================
 
 from __future__ import annotations
@@ -47,18 +47,15 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 post_fn=fake_post,
                 now_fn=lambda: fake_now[0],
             )
-            ok1 = await adapter.send_or_update_heartbeat("CascadeBot", autodelete_sec=600.0, status_line="OK1")
-            self.assertTrue(ok1)
+            self.assertTrue(await adapter.send_or_update_heartbeat("CascadeBot", autodelete_sec=600.0, status_line="OK1"))
             self.assertEqual(calls[-1][0], "sendMessage")
 
             fake_now[0] = 1300.0
-            ok2 = await adapter.send_or_update_heartbeat("CascadeBot", autodelete_sec=600.0, status_line="OK2")
-            self.assertTrue(ok2)
+            self.assertTrue(await adapter.send_or_update_heartbeat("CascadeBot", autodelete_sec=600.0, status_line="OK2"))
             self.assertEqual(calls[-1][0], "editMessageText")
 
             fake_now[0] = 1700.0
-            ok3 = await adapter.send_or_update_heartbeat("CascadeBot", autodelete_sec=600.0, status_line="OK3")
-            self.assertTrue(ok3)
+            self.assertTrue(await adapter.send_or_update_heartbeat("CascadeBot", autodelete_sec=600.0, status_line="OK3"))
             self.assertEqual([c[0] for c in calls[-2:]], ["deleteMessage", "sendMessage"])
         finally:
             if prev_silent is None:
@@ -75,10 +72,11 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
 
             orch = BotOrchestrator(
                 app_cfg=cfg,
+                state_root=root,
                 strategies_dir=PROJECT_ROOT / "CFG" / "strategies",
                 runtime_dir=root / "runtime",
                 analytics_dir=root / "analytics",
-                cache_dir=root / "cache",
+                cache_dir=root / "CACHE",
                 logs_dir=root / "logs",
                 api_key=None,
                 api_secret=None,
@@ -88,7 +86,6 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             orch.initialize_universe(["SUIUSDT"], {"SUIUSDT": spec})
 
             t0 = 1_700_000_000_000
-            # 1. Warmup 35s around $100
             for sec in range(35):
                 ts = t0 + sec * 1000
                 await orch.handle_spot_tick(SpotTick("SUIUSDT", 99.99, 100.01, 100.0, ts))
@@ -96,27 +93,21 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
                 await orch.handle_agg_trade(AggTrade("SUIUSDT", 100.0, 10.0, 1000.0, True, ts))
                 await orch.handle_agg_trade(AggTrade("SUIUSDT", 100.0, 10.0, 1000.0, False, ts + 200))
 
-            # 2. Cascade flush -> Phase 1 ARMING
             t_arm = t0 + 36_000
             await orch.handle_spot_tick(SpotTick("SUIUSDT", 99.85, 99.87, 99.86, t_arm))
             await orch.handle_depth(DepthSnapshot("SUIUSDT", [(97.70, 20.0)], [(97.80, 20.0)], t_arm))
             await orch.handle_liquidation(LiquidationEvent("SUIUSDT", "SELL", 97.75, 150.0, 14662.5, t_arm))
             await orch.handle_agg_trade(AggTrade("SUIUSDT", 97.75, 450.0, 43987.5, True, t_arm))
 
-            # 3. Exhaustion + Rebound -> Phase 2 TRIGGER -> Pending POST_ONLY_LIMIT
             t_trig = t_arm + 1500
             await orch.handle_spot_tick(SpotTick("SUIUSDT", 99.85, 99.87, 99.86, t_trig))
             await orch.handle_depth(DepthSnapshot("SUIUSDT", [(97.96, 40.0)], [(98.02, 10.0)], t_trig))
             await orch.handle_agg_trade(AggTrade("SUIUSDT", 98.00, 10.0, 980.0, False, t_trig))
 
+            # Default paper slot uses LIMIT_IOC -> fills immediately over L2 book
             slot = orch.slots[0]
-            self.assertTrue(slot.broker.has_pending_order("SUIUSDT"))
+            self.assertTrue(slot.broker.has_open_position("SUIUSDT", "LONG"))
 
-            # 4. Trade-through fills the resting Post-Only BUY limit
-            await orch.handle_agg_trade(AggTrade("SUIUSDT", 97.90, 5.0, 489.5, True, t_trig + 400))
-            self.assertTrue(slot.broker.has_open_position("SUIUSDT"))
-
-            # 5. Snapback to Spot -> OrderbookHunter TAKE_PROFIT_HUNTER close + CascadeRecorder flush
             t_tp = t_trig + 16_000
             await orch.handle_depth(DepthSnapshot("SUIUSDT", [(99.90, 20.0)], [(99.95, 20.0)], t_tp))
             await orch.run_maintenance_step(t_tp)
@@ -126,7 +117,6 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(slot.analytics.state["realized_pnl_usd"], 0.0)
             self.assertEqual(slot.recorder.recorded_count, 1)
 
-            # 6. Verify Telegram router formatting, whitelist, and LogExportService
             log_file = root / "logs" / "all.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             log_file.write_text("line1\nline2\nline3\n", encoding="utf-8")
@@ -134,11 +124,11 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             tail_out = root / "logs" / "tail.log"
             self.assertTrue(log_svc.extract_log_tail(log_file, tail_out, max_lines=2))
             self.assertEqual(tail_out.read_text(encoding="utf-8").splitlines(), ["line2", "line3"])
-            backup = orch.runtime_store.export_backup()
-            self.assertTrue(backup.exists())
+            self.assertTrue(orch.runtime_store.export_backup().exists())
 
             router = CascadeTelegramRouter(orch, log_svc, log_tail_lines=100)
             self.assertIn("CascadeClimax Control Panel", router.format_status_text())
+            self.assertIn("sides=<code>single</code>", router.format_status_text())
             self.assertIn("Аналитика CascadeClimax", router.format_primary_analytics_text())
 
             recv = CascadeTelegramReceiver(orch, None, [610822492], root / "logs", 100, 30.0, 10.0)
