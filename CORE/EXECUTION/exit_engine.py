@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: CORE/EXECUTION/exit_engine.py
-# ROLE: Entry plan sizing, isolated liquidation math, TP/SL/BE, and OrderbookHunter exit engine
+# ROLE: Entry plan sizing (pure notional order_size_usd), TP/SL/BE, and OrderbookHunter exit engine
 # ============================================================
 
 from __future__ import annotations

@@ -3,7 +3,7 @@
     "name": "CascadeClimaxBot",
     "_desc_name": "Отображаемое имя бота в логах и Telegram-панели",
     "mode": "PAPER",
-    "_desc_mode": "Режим исполнения: 'PAPER' (бумажная торговля по живым L2 стаканам и aggTrade) | 'PROD' (боевой Binance Futures HEDGE ISOLATED)",
+    "_desc_mode": "Режим исполнения: 'PAPER' (бумажная торговля по живым L2 стаканам и aggTrade) | 'PROD' (боевой Binance Futures HEDGE)",
     "auto_start": true,
     "_desc_auto_start": "true = сразу разрешить входы после прогрева WS-стримов; false = старт в паузе до команды ▶️ Start в Telegram",
     "game_loop_interval_sec": 0.1,
