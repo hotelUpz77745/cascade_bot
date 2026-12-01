@@ -157,6 +157,8 @@ class BotOrchestrator:
         self._agg_stream: Optional[FuturesAggTradeStream] = None
         self._liq_stream: Optional[FuturesLiquidationStream] = None
         self._spot_stream: Optional[SpotOracleStream] = None
+        self._last_spot_rx_mono: Optional[float] = None
+        self._clock_offset_ms: Optional[int] = None
 
         self._build_slots()
 
@@ -371,6 +373,9 @@ class BotOrchestrator:
                 slot.broker.on_depth_update(snap)
 
     async def handle_spot_tick(self, tick: SpotTick) -> None:
+        self._last_spot_rx_mono = time.monotonic()
+        if self._spot_stream is not None and self._clock_offset_ms is not None:
+            tick = SpotTick(tick.symbol, tick.bid, tick.ask, tick.mid, tick.event_time_ms - self._clock_offset_ms)
         for slot in self.slots:
             st = slot.market_states.get(tick.symbol)
             if st is not None:
@@ -383,6 +388,11 @@ class BotOrchestrator:
                 st.on_liquidation(event)
 
     async def handle_agg_trade(self, trade: AggTrade) -> None:
+        if self._agg_stream is not None:
+            self._clock_offset_ms = int(time.time() * 1000) - trade.event_time_ms
+        spot_age_ms = (
+            int((time.monotonic() - self._last_spot_rx_mono) * 1000) if self._last_spot_rx_mono is not None else None
+        )
         sym = trade.symbol
         can_enter_sym = (
             (not self.is_paused)
@@ -403,7 +413,9 @@ class BotOrchestrator:
             if len(blocked_sides) >= 2:
                 continue
 
-            signal, _reason = slot.detector.evaluate(st, trade.event_time_ms, blocked_sides=blocked_sides)
+            signal, _reason = slot.detector.evaluate(
+                st, trade.event_time_ms, blocked_sides=blocked_sides, spot_stream_age_ms=spot_age_ms
+            )
             if signal is None:
                 continue
 

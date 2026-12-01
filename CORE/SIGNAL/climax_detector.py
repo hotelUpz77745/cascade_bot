@@ -77,12 +77,13 @@ class CascadeClimaxDetector:
         now_ms: int,
         *,
         blocked_sides: Optional[Set[SideType]] = None,
+        spot_stream_age_ms: Optional[int] = None,
     ) -> Tuple[Optional[CascadeSignal], str]:
         sym = state.symbol
         if state.depth is None or state.spot_tick is None:
             return None, "NO_BOOK_OR_SPOT"
 
-        oracle_age = state.get_oracle_age_ms(now_ms)
+        oracle_age = state.get_oracle_age_ms(now_ms, spot_stream_age_ms=spot_stream_age_ms)
         if oracle_age is None or oracle_age > self.passport.windows_ms.max_oracle_desync_ms:
             self.clear_armed(sym)
             return None, "ORACLE_DESYNC"

@@ -204,7 +204,15 @@ class SymbolMarketState:
         self._evict_windows(now_ms)
         return self._long_liq_usd if side.upper() == "LONG" else self._short_liq_usd
 
-    def get_oracle_age_ms(self, now_ms: int) -> Optional[int]:
+    def get_oracle_age_ms(self, now_ms: int, spot_stream_age_ms: Optional[int] = None) -> Optional[int]:
+        """
+        Checks freshness of Futures depth (Binance server clock) and Spot Oracle.
+        When spot_stream_age_ms is supplied (global Spot WS monotonic heartbeat), a quiet
+        mid-cap symbol whose Spot bid/ask didn't change for >1.5s won't trigger false ORACLE_DESYNC,
+        while a stalled Spot WS connection still halts entries immediately.
+        """
         if self.spot_tick is None or self.depth is None:
             return None
-        return max(abs(now_ms - self.spot_tick.event_time_ms), abs(now_ms - self.depth.event_time_ms))
+        depth_age = abs(now_ms - self.depth.event_time_ms)
+        spot_age = spot_stream_age_ms if spot_stream_age_ms is not None else abs(now_ms - self.spot_tick.event_time_ms)
+        return max(depth_age, spot_age)

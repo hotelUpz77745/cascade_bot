@@ -125,6 +125,25 @@ class TestMarketStateAndClimaxDetector(unittest.TestCase):
         self.assertIsNone(sig2)
         self.assertEqual(reason2, "ARM_EXPIRED")
 
+    def test_oracle_freshness_uses_stream_heartbeat_when_spot_quiet(self) -> None:
+        st = SymbolMarketState("KAVAUSDT", self.passport.windows_ms)
+        now = self._warmup_normal_market(st)
+        # Spot calmly unchanged for 5 seconds while Futures dumps -> alive Spot WS must allow arming!
+        t_dump = now + 5000
+        st.on_depth(DepthSnapshot("KAVAUSDT", [(97.75, 10.0)], [(97.85, 15.0)], t_dump))
+        st.on_liquidation(LiquidationEvent("KAVAUSDT", "SELL", 97.8, 120.0, 11736.0, t_dump))
+        st.on_agg_trade(AggTrade("KAVAUSDT", 97.8, 400.0, 39120.0, True, t_dump))
+
+        sig_ok, reason_ok = self.detector.evaluate(st, t_dump, spot_stream_age_ms=80)
+        self.assertIsNone(sig_ok)
+        self.assertEqual(reason_ok, "ARMED_LONG")
+
+        # If global Spot WS stalls (> 1500ms) -> immediately clears arm and returns ORACLE_DESYNC
+        sig_bad, reason_bad = self.detector.evaluate(st, t_dump + 100, spot_stream_age_ms=2000)
+        self.assertIsNone(sig_bad)
+        self.assertEqual(reason_bad, "ORACLE_DESYNC")
+        self.assertIsNone(self.detector.get_armed_context("KAVAUSDT", "LONG"))
+
 
 if __name__ == "__main__":
     unittest.main()
