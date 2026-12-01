@@ -205,17 +205,17 @@ class CascadeClimaxDetector:
             self._armed.pop(sym, None)
             return None, "REBOUND_MISSED"
 
-        adverse_obi = (
-            OrderbookMath.calc_adverse_obi_ratio(
-                state.depth.bids, state.depth.asks, ctx.side, exh.obi_depth_levels
-            )
+        bid_obi = (
+            OrderbookMath.calc_obi_ratio(state.depth.bids, state.depth.asks, exh.obi_depth_levels)
             if state.depth is not None
             else None
         )
-        if adverse_obi is None or adverse_obi > exh.max_adverse_obi_ratio:
+        if bid_obi is None:
+            return None, "ADVERSE_OBI"
+        adverse_obi = (1.0 - bid_obi) if ctx.side == "LONG" else bid_obi
+        if adverse_obi > exh.max_adverse_obi_ratio:
             return None, "ADVERSE_OBI"
 
-        bid_obi = OrderbookMath.calc_obi_ratio(state.depth.bids, state.depth.asks, exh.obi_depth_levels)
         vwap_dev = (perp_mid - vwap) / vwap
         self._armed.pop(sym, None)
         signal = CascadeSignal(
@@ -231,7 +231,7 @@ class CascadeClimaxDetector:
             burst_usd=ctx.arm_burst_usd,
             volume_surge_mult=ctx.arm_volume_surge_mult,
             liq_usd=max(ctx.arm_liq_usd, state.get_liq_usd(now_ms, ctx.side)),
-            obi_ratio=bid_obi if bid_obi is not None else 0.5,
+            obi_ratio=bid_obi,
             spread_ratio=spread,
         )
         return signal, "TRIGGERED"
