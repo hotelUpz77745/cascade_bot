@@ -68,7 +68,6 @@ class TestArchitectureIntegrity(unittest.TestCase):
         )
         tracked = {line.strip() for line in res.stdout.splitlines() if line.strip()}
         self.assertNotIn(".env", tracked, "SECURITY VIOLATION: .env must never be tracked by git")
-        self.assertIn(".env.example", tracked)
 
     def test_cfg_json_unit_naming_discipline(self) -> None:
         cfg_files = list((PROJECT_ROOT / "CFG").rglob("*.json"))

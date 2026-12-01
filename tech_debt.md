@@ -77,7 +77,7 @@
 
 | Этап | Опорная точка (Milestone) | Ключевые модули | Критерий готовности (DoD) | Статус |
 |---|---|---|---|---|
-| **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.env.example`, `.gitignore`, `CFG/app.json`, `CFG/strategies/cascade_climax_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init | `DONE` |
+| **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.gitignore`, `CFG/app.json`, `CFG/strategies/cascade_climax_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init | `DONE` |
 | **M2** | Сетевой слой Binance (REST + 3 WS стрима + Discovery) | `API/BINANCE/{validator,public,discovery,rest_client,ws_depth_stream,ws_flow_stream,ws_spot_oracle}.py` | Пересечение `Futures ∩ Spot`, кэш спецификаций, чанкованные WS с автореконнектом | `DONE` |
 | **M3** | Математическое ядро и 2-фазный детектор климакса | `CORE/{models,config_models}.py`, `CORE/MATH/orderbook_math.py`, `CORE/SIGNAL/{market_state,climax_detector}.py` | Numba `@njit` VWAP/OBI/Hunter, O(1) deque-окна, 2-фазный детектор + анти-скам фильтр спота | `DONE` |
 | **M4** | Исполнение (Paper + Prod-ready), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Честный Post-Only trade-through, L2 VWAP fill, изолированная ликвидация, BE + Hunter + TTL | `DONE` |
