@@ -15,9 +15,8 @@ from CORE.models import CascadeSignal, DepthSnapshot, OpenPosition, OrderPlan, S
 
 class CascadeExitEngine:
     """
-    Pure stateless planning & exit evaluation engine (100% unit-testable, zero I/O):
-    - computes isolated-margin OrderPlan anchored to Spot/VWAP TP and cascade extreme SL;
-    - calculates isolated liquidation price;
+    Pure stateless planning & exit evaluation engine (100% unit-testable, zero I/O, leverage-free):
+    - computes notional OrderPlan (order_size_usd) anchored to Spot/VWAP TP and cascade extreme SL;
     - manages breakeven stop promotion, OrderbookHunter liquidity TP, and max_hold TTL.
     """
 
@@ -43,19 +42,6 @@ class CascadeExitEngine:
         d_step = Decimal(str(spec.step_size))
         q = float((d_qty / d_step).to_integral_value(rounding=ROUND_FLOOR) * d_step)
         return q if q >= spec.min_qty else 0.0
-
-    @staticmethod
-    def calc_isolated_liquidation_price(
-        entry_price: float,
-        side: str,
-        leverage: int,
-        maintenance_margin_ratio: float,
-    ) -> float:
-        """Approximate isolated-margin liquidation price on Binance USD-M Futures."""
-        margin_buffer = max(0.001, (1.0 / max(1, int(leverage))) - float(maintenance_margin_ratio))
-        if side.upper() == "LONG":
-            return max(0.0, entry_price * (1.0 - margin_buffer))
-        return entry_price * (1.0 + margin_buffer)
 
     def _compute_tp_price(self, signal: CascadeSignal, ref_entry: float) -> float:
         ext = self.passport.exit
@@ -133,7 +119,7 @@ class CascadeExitEngine:
         if ref_entry <= 0.0:
             return None
 
-        target_notional = slot_cfg.margin_per_trade_usd * slot_cfg.leverage
+        target_notional = slot_cfg.order_size_usd
         raw_qty = target_notional / ref_entry
         qty = self._quantize_qty(raw_qty, spec)
         min_notional = max(slot_cfg.min_order_notional_usd, spec.min_notional_usd if spec is not None else 0.0)
@@ -150,8 +136,7 @@ class CascadeExitEngine:
             qty=qty,
             limit_price=limit_price,
             entry_ref_price=ref_entry,
-            margin_usd=slot_cfg.margin_per_trade_usd,
-            leverage=slot_cfg.leverage,
+            notional_usd=qty * ref_entry,
             stop_loss=sl_price,
             take_profit=tp_price,
             signal_ts_ms=signal.signal_ts_ms,
@@ -171,10 +156,9 @@ class CascadeExitEngine:
     ) -> Tuple[Optional[str], Optional[float]]:
         """
         Evaluates open position triggers in strict priority:
-        1. Isolated liquidation guard
-        2. Stop-loss / Breakeven stop
-        3. Take-profit (optionally refined via OrderbookHunter L2 liquidity pool)
-        4. Max-hold TTL expiration
+        1. Stop-loss / Breakeven stop
+        2. Take-profit (optionally refined via OrderbookHunter L2 liquidity pool)
+        3. Max-hold TTL expiration
         Returns (exit_reason, optional_target_price) or (None, None).
         """
         if last_price <= 0.0:
@@ -208,11 +192,7 @@ class CascadeExitEngine:
                 pos.stop_loss = be_price
                 pos.breakeven_activated = True
 
-        # 2. Isolated Liquidation Check
-        if (is_long and last_price <= pos.liquidation_price) or ((not is_long) and last_price >= pos.liquidation_price):
-            return "ISOLATED_LIQUIDATION", pos.liquidation_price
-
-        # 3. Stop-Loss / Breakeven Check
+        # 2. Stop-Loss / Breakeven Check
         if pos.stop_loss is not None:
             if (is_long and last_price <= pos.stop_loss) or ((not is_long) and last_price >= pos.stop_loss):
                 reason = "BREAKEVEN_STOP" if pos.breakeven_activated else "STOP_LOSS"

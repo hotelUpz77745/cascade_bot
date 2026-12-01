@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock
 
 os.environ["CASCADE_SILENT_MODE"] = "1"
 
@@ -127,8 +128,11 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(orch.runtime_store.export_backup().exists())
 
             router = CascadeTelegramRouter(orch, log_svc, log_tail_lines=100)
-            self.assertIn("CascadeClimax Control Panel", router.format_status_text())
-            self.assertIn("sides=<code>single</code>", router.format_status_text())
+            status_txt = router.format_status_text()
+            self.assertIn("CascadeClimax Control Panel", status_txt)
+            self.assertIn("sides=<code>single</code>", status_txt)
+            self.assertIn("Сайз: <code>$100.00</code>", status_txt)
+            self.assertIn("Источник: <code>volume_filter</code>", status_txt)
             self.assertIn("Аналитика CascadeClimax", router.format_primary_analytics_text())
 
             recv = CascadeTelegramReceiver(orch, None, [610822492], root / "logs", 100, 30.0, 10.0)
@@ -136,6 +140,45 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(recv.is_user_allowed(999999))
             recv_open = CascadeTelegramReceiver(orch, None, [], root / "logs", 100, 30.0, 10.0)
             self.assertTrue(recv_open.is_user_allowed(999999))
+
+    async def test_orchestrator_discovers_distinct_symbol_sources_per_slot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = copy.deepcopy(self.app_cfg)
+            cfg["telegram"]["enabled"] = False
+            cfg["active_strategies"]["cascade_climax_ioc_paper"]["symbols"] = "volume_filter"
+            cfg["active_strategies"]["cascade_climax_maker_paper"]["enabled"] = True
+            cfg["active_strategies"]["cascade_climax_maker_paper"]["symbols"] = "top100"
+
+            orch = BotOrchestrator(
+                app_cfg=cfg,
+                state_root=root,
+                strategies_dir=PROJECT_ROOT / "CFG" / "strategies",
+                runtime_dir=root / "runtime",
+                analytics_dir=root / "analytics",
+                cache_dir=root / "CACHE",
+                logs_dir=root / "logs",
+                api_key=None,
+                api_secret=None,
+                tg_token=None,
+            )
+            sp_sui = SymbolSpec("SUIUSDT", 0.0001, 0.1, 0.1, 5.0, 4, 1)
+            sp_xrp = SymbolSpec("XRPUSDT", 0.0001, 0.1, 0.1, 5.0, 4, 1)
+
+            async def fake_discover(source: str = "volume_filter", **_kw: Any):
+                if source == "volume_filter":
+                    return ["SUIUSDT"], {"SUIUSDT": sp_sui}
+                return ["XRPUSDT"], {"XRPUSDT": sp_xrp}
+
+            orch.discovery.discover = AsyncMock(side_effect=fake_discover)  # type: ignore[method-assign]
+            union_syms, slot_map, specs = await orch._discover_for_slots(force_refresh=False)
+            self.assertEqual(union_syms, ["SUIUSDT", "XRPUSDT"])
+            self.assertEqual(slot_map["cascade_climax_ioc_paper"], ["SUIUSDT"])
+            self.assertEqual(slot_map["cascade_climax_maker_paper"], ["XRPUSDT"])
+            orch.initialize_universe(union_syms, specs, slot_symbols_map=slot_map)
+            self.assertEqual(orch.slots[0].eligible_symbols, {"SUIUSDT"})
+            self.assertEqual(orch.slots[1].eligible_symbols, {"XRPUSDT"})
+            self.assertEqual(set(orch.symbols), {"SUIUSDT", "XRPUSDT"})
 
 
 if __name__ == "__main__":

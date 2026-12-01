@@ -82,12 +82,39 @@ class TestConfigAndDiscovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(KeyError):
             StrategyPassport.from_dict(broken)
 
-    def test_ab_slots_defaults_ioc_enabled_and_maker_standby(self) -> None:
-        ioc_slot = SlotConfig.from_dict("cascade_climax_ioc_paper", self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"])
-        maker_slot = SlotConfig.from_dict("cascade_climax_maker_paper", self.app_cfg["active_strategies"]["cascade_climax_maker_paper"])
+    def test_ab_slots_defaults_ioc_enabled_and_symbols_source_validation(self) -> None:
+        ioc_slot = SlotConfig.from_dict(
+            "cascade_climax_ioc_paper", self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"]
+        )
+        maker_slot = SlotConfig.from_dict(
+            "cascade_climax_maker_paper", self.app_cfg["active_strategies"]["cascade_climax_maker_paper"]
+        )
         self.assertTrue(ioc_slot.enabled)
         self.assertFalse(maker_slot.enabled)
+        self.assertEqual(ioc_slot.order_size_usd, 100.0)
+        self.assertEqual(ioc_slot.symbols_source, "volume_filter")
+        self.assertEqual(ioc_slot.explicit_symbols, [])
         self.assertEqual(self.app_cfg["discovery"]["min_daily_volume_usdt"], 20000000.0)
+
+        # Valid string "top100"
+        top_raw = copy.deepcopy(self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"])
+        top_raw["symbols"] = "top100"
+        top_slot = SlotConfig.from_dict("top_slot", top_raw)
+        self.assertEqual(top_slot.symbols_source, "top100")
+
+        # Valid explicit non-empty list
+        exp_raw = copy.deepcopy(self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"])
+        exp_raw["symbols"] = ["suiusdt", "DOGEUSDT"]
+        exp_slot = SlotConfig.from_dict("exp_slot", exp_raw)
+        self.assertEqual(exp_slot.symbols_source, "explicit")
+        self.assertEqual(exp_slot.explicit_symbols, ["SUIUSDT", "DOGEUSDT"])
+
+        # Empty list [] and unknown string MUST fail fast
+        for bad_val in ([], "unknown_preset", 123):
+            bad_raw = copy.deepcopy(self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"])
+            bad_raw["symbols"] = bad_val
+            with self.assertRaises(ValueError):
+                SlotConfig.from_dict("bad_slot", bad_raw)
 
     async def test_volume_filter_20m_caches_and_reuses_until_ttl_expires(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -150,11 +177,10 @@ class TestConfigAndDiscovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(syms3, ["SUIUSDT", "ARBUSDT"])
             self.assertEqual(public.get_futures_24h_tickers.call_count, 2)
 
-    async def test_static_list_top100_mode_and_active_retention_merge(self) -> None:
+    async def test_top100_source_explicit_source_and_active_retention_merge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             disc_cfg = copy.deepcopy(self.app_cfg["discovery"])
-            disc_cfg["mode"] = "static_list"
             disc_cfg["static_symbols_file"] = str(PROJECT_ROOT / "CFG" / "top100_symbols.json")
 
             public = BinancePublicClient(self.app_cfg["binance"])
@@ -174,8 +200,11 @@ class TestConfigAndDiscovery(unittest.IsolatedAsyncioTestCase):
                 cache_dir=root / "CACHE",
                 state_root=root,
             )
-            syms, _ = await disc.discover()
+            syms, _ = await disc.discover(source="top100")
             self.assertEqual(syms, ["XRPUSDT", "SUIUSDT"])
+
+            syms_exp, _ = await disc.discover(source="explicit", explicit_symbols=["SUIUSDT", "NONEXISTUSDT"])
+            self.assertEqual(syms_exp, ["SUIUSDT"])
 
             # Active-Trade Protection merge
             eligible, monitored = BinanceUniverseDiscovery.merge_with_retained_active(

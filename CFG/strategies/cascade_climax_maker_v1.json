@@ -72,9 +72,7 @@
     "maker_fee_rate": 0.0002,
     "_desc_maker_fee_rate": "Комиссия мейкера Binance Futures VIP0 в долях от 1 (0.0002 = 0.02% на сторону)",
     "taker_fee_rate": 0.0005,
-    "_desc_taker_fee_rate": "Комиссия тейкера Binance Futures VIP0 в долях от 1 (0.0005 = 0.05% на сторону)",
-    "maintenance_margin_ratio": 0.005,
-    "_desc_maintenance_margin_ratio": "Поддерживающая маржа для симуляции ликвидации изолированной позиции в долях от 1 (0.005 = 0.50%)"
+    "_desc_taker_fee_rate": "Комиссия тейкера Binance Futures VIP0 в долях от 1 (0.0005 = 0.05% на сторону)"
   },
   "exit": {
     "tp_anchor_mode": "MIN_SPOT_VWAP",

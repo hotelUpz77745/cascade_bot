@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: CORE/EXECUTION/paper_broker.py
-# ROLE: Realistic Hedge-ready PAPER broker (L2 VWAP, strict Post-Only trade-through, isolated liquidation)
+# ROLE: Realistic Hedge-mode PAPER broker (pure notional order_size_usd, L2 VWAP, Post-Only trade-through)
 # ============================================================
 
 from __future__ import annotations
@@ -29,11 +29,11 @@ from CORE.models import (
 
 class PaperExecutionBroker(ExecutionBroker):
     """
-    Honest live-tick Hedge-mode paper broker:
+    Honest live-tick Hedge-mode paper broker operating purely in notional USD (leverage-free):
     - keyed by (symbol, side), enforcing passport.sides.mode ('single'|'both'|'long_only'|'short_only');
     - LIMIT_IOC: conservative Numba VWAP fill over live L2 depth with volatility discount (taker fee);
     - POST_ONLY_LIMIT: fills ONLY on strict trade-through by live aggTrade (maker fee);
-    - Isolated margin accounting + liquidation cap at -margin_usd per leg + atomic runtime persistence.
+    - Atomic per-symbol Hedge runtime persistence via RuntimeStateStore.
     """
 
     def __init__(
@@ -79,11 +79,6 @@ class PaperExecutionBroker(ExecutionBroker):
             self.positions.get((sym, "SHORT")),
         )
         self.runtime_store.save_slot_meta(self.slot_cfg.slot_id, self.start_balance_usd, self.balance_usd)
-
-    def _locked_margin_usd(self) -> float:
-        pos_m = sum(p.margin_usd for p in self.positions.values())
-        ord_m = sum(o.margin_usd for o in self.pending_orders.values())
-        return pos_m + ord_m
 
     def has_open_position(self, symbol: str, side: Optional[SideType] = None) -> bool:
         sym = symbol.upper()
@@ -144,8 +139,7 @@ class PaperExecutionBroker(ExecutionBroker):
         unr = 0.0
         for (sym, _side), pos in self.positions.items():
             px = self.last_prices.get(sym, pos.entry_price)
-            raw_pnl = (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
-            unr += max(-pos.margin_usd, raw_pnl)
+            unr += (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
         return max(0.0, self.balance_usd + unr)
 
     def on_depth_update(self, depth: DepthSnapshot) -> None:
@@ -179,8 +173,6 @@ class PaperExecutionBroker(ExecutionBroker):
                 qty=order.qty,
                 fill_price=order.limit_price,
                 fill_ts_ms=trade.event_time_ms,
-                margin_usd=order.margin_usd,
-                leverage=order.leverage,
                 stop_loss=order.stop_loss,
                 take_profit=order.take_profit,
                 fee_rate=self.passport.execution.maker_fee_rate,
@@ -197,10 +189,8 @@ class PaperExecutionBroker(ExecutionBroker):
             return False, f"SIDE_BLOCKED:{self.passport.sides.mode}"
         if (len(self.positions) + len(self.pending_orders)) >= self.slot_cfg.max_open_positions:
             return False, "MAX_OPEN_POSITIONS"
-
-        free_margin = self.balance_usd - self._locked_margin_usd()
-        if free_margin < plan.margin_usd:
-            return False, "INSUFFICIENT_MARGIN"
+        if self.get_equity_usd() <= 0.0:
+            return False, "ZERO_EQUITY"
 
         key: PositionKey = (sym, plan.side)
         if plan.order_type == "POST_ONLY_LIMIT":
@@ -213,8 +203,7 @@ class PaperExecutionBroker(ExecutionBroker):
                 order_type=plan.order_type,
                 qty=plan.qty,
                 limit_price=plan.limit_price,
-                margin_usd=plan.margin_usd,
-                leverage=plan.leverage,
+                notional_usd=plan.notional_usd,
                 stop_loss=plan.stop_loss,
                 take_profit=plan.take_profit,
                 created_ts_ms=plan.signal_ts_ms,
@@ -225,7 +214,7 @@ class PaperExecutionBroker(ExecutionBroker):
             )
             self.logger.info(
                 f"[PAPER PENDING] {sym} {plan.side} POST_ONLY qty={plan.qty:.6g} "
-                f"limit={plan.limit_price:.6g} ttl={plan.entry_ttl_ms}ms"
+                f"notional=${plan.notional_usd:.2f} limit={plan.limit_price:.6g} ttl={plan.entry_ttl_ms}ms"
             )
             return True, "PENDING_POST_ONLY"
 
@@ -255,8 +244,6 @@ class PaperExecutionBroker(ExecutionBroker):
             qty=filled_qty,
             fill_price=fill_px,
             fill_ts_ms=plan.signal_ts_ms,
-            margin_usd=plan.margin_usd,
-            leverage=plan.leverage,
             stop_loss=plan.stop_loss,
             take_profit=plan.take_profit,
             fee_rate=exe.taker_fee_rate,
@@ -275,8 +262,6 @@ class PaperExecutionBroker(ExecutionBroker):
         qty: float,
         fill_price: float,
         fill_ts_ms: int,
-        margin_usd: float,
-        leverage: int,
         stop_loss: float,
         take_profit: float,
         fee_rate: float,
@@ -284,24 +269,17 @@ class PaperExecutionBroker(ExecutionBroker):
         spot_price: float,
         vwap_price: float,
     ) -> OpenPosition:
-        entry_fee = (qty * fill_price) * fee_rate
+        notional_usd = qty * fill_price
+        entry_fee = notional_usd * fee_rate
         self.balance_usd -= entry_fee
 
-        liq_price = CascadeExitEngine.calc_isolated_liquidation_price(
-            entry_price=fill_price,
-            side=side,
-            leverage=leverage,
-            maintenance_margin_ratio=self.passport.execution.maintenance_margin_ratio,
-        )
         pos = OpenPosition(
             symbol=symbol,
             side=side,
             qty=qty,
             entry_price=fill_price,
             entry_ts_ms=fill_ts_ms,
-            margin_usd=margin_usd,
-            leverage=leverage,
-            liquidation_price=liq_price,
+            notional_usd=notional_usd,
             stop_loss=stop_loss,
             take_profit=take_profit,
             breakeven_activated=False,
@@ -323,13 +301,12 @@ class PaperExecutionBroker(ExecutionBroker):
             self.on_trade_event(
                 f"📥 <b>[PAPER] OPEN {symbol} {side}</b> (<code>{order_type}</code>)\n"
                 f"Fill: <code>{fill_price:.6g}</code> | Qty: <code>{qty:.6g}</code> | "
-                f"Margin: <code>${margin_usd:.2f}</code> ({leverage}x)\n"
-                f"TP: <code>{take_profit:.6g}</code> | SL: <code>{stop_loss:.6g}</code> | "
-                f"Liq: <code>{liq_price:.6g}</code>"
+                f"Size: <code>${notional_usd:.2f}</code>\n"
+                f"TP: <code>{take_profit:.6g}</code> | SL: <code>{stop_loss:.6g}</code>"
             )
         self.logger.info(
-            f"[PAPER OPEN] {symbol} {side} {order_type} qty={qty:.6g} fill={fill_price:.6g} "
-            f"TP={take_profit:.6g} SL={stop_loss:.6g} Liq={liq_price:.6g}"
+            f"[PAPER OPEN] {symbol} {side} {order_type} qty={qty:.6g} size=${notional_usd:.2f} "
+            f"fill={fill_price:.6g} TP={take_profit:.6g} SL={stop_loss:.6g}"
         )
         return pos
 
@@ -352,42 +329,30 @@ class PaperExecutionBroker(ExecutionBroker):
         ext = self.passport.exit
         is_long = pos.side == "LONG"
 
-        if reason == "ISOLATED_LIQUIDATION":
-            exit_px = pos.liquidation_price
-            exit_fee = (exit_px * pos.qty) * exe.taker_fee_rate
-            net_pnl = -pos.margin_usd
-            gross_pnl = net_pnl + pos.entry_fee_usd + exit_fee
-            self.balance_usd += (pos.entry_fee_usd - pos.margin_usd)
-        else:
-            book = depth if depth is not None else self.last_depths.get(sym)
-            if reason == "TAKE_PROFIT_HUNTER" and target_price is not None and target_price > 0.0:
-                exit_px = target_price
-            elif book is not None and (book.bids if is_long else book.asks):
-                vwap_px = OrderbookMath.calculate_vwap_by_qty(
-                    book.bids if is_long else book.asks,
-                    target_qty=pos.qty,
-                    volatility_discount=exe.volatility_discount_ratio,
-                )
-                if vwap_px is not None:
-                    exit_px = vwap_px
-                else:
-                    ref = self.last_prices.get(sym, pos.entry_price)
-                    exit_px = ref * (1.0 - ext.exit_slip_ratio) if is_long else ref * (1.0 + ext.exit_slip_ratio)
+        book = depth if depth is not None else self.last_depths.get(sym)
+        if reason == "TAKE_PROFIT_HUNTER" and target_price is not None and target_price > 0.0:
+            exit_px = target_price
+        elif book is not None and (book.bids if is_long else book.asks):
+            vwap_px = OrderbookMath.calculate_vwap_by_qty(
+                book.bids if is_long else book.asks,
+                target_qty=pos.qty,
+                volatility_discount=exe.volatility_discount_ratio,
+            )
+            if vwap_px is not None:
+                exit_px = vwap_px
             else:
-                ref = target_price if (target_price is not None and target_price > 0.0) else self.last_prices.get(sym, pos.entry_price)
+                ref = self.last_prices.get(sym, pos.entry_price)
                 exit_px = ref * (1.0 - ext.exit_slip_ratio) if is_long else ref * (1.0 + ext.exit_slip_ratio)
+        else:
+            ref = target_price if (target_price is not None and target_price > 0.0) else self.last_prices.get(sym, pos.entry_price)
+            exit_px = ref * (1.0 - ext.exit_slip_ratio) if is_long else ref * (1.0 + ext.exit_slip_ratio)
 
-            gross_pnl = (exit_px - pos.entry_price) * pos.qty if is_long else (pos.entry_price - exit_px) * pos.qty
-            exit_fee = (exit_px * pos.qty) * exe.taker_fee_rate
-            net_pnl = gross_pnl - pos.entry_fee_usd - exit_fee
-            if net_pnl < -pos.margin_usd:
-                net_pnl = -pos.margin_usd
-                self.balance_usd += (pos.entry_fee_usd - pos.margin_usd)
-            else:
-                self.balance_usd += gross_pnl - exit_fee
-
+        gross_pnl = (exit_px - pos.entry_price) * pos.qty if is_long else (pos.entry_price - exit_px) * pos.qty
+        exit_fee = (exit_px * pos.qty) * exe.taker_fee_rate
+        self.balance_usd += gross_pnl - exit_fee
         total_fees = pos.entry_fee_usd + exit_fee
-        roi_on_margin = net_pnl / max(1e-9, pos.margin_usd)
+        net_pnl = gross_pnl - total_fees
+        trade_roi = net_pnl / max(1e-9, pos.notional_usd)
         self._persist(sym)
 
         trade = ClosedTrade(
@@ -398,14 +363,13 @@ class PaperExecutionBroker(ExecutionBroker):
             exit_price=exit_px,
             entry_ts_ms=pos.entry_ts_ms,
             exit_ts_ms=ts_ms,
-            margin_usd=pos.margin_usd,
-            leverage=pos.leverage,
+            notional_usd=pos.notional_usd,
             stop_loss=pos.stop_loss,
             take_profit=pos.take_profit,
             gross_pnl_usd=gross_pnl,
             fees_usd=total_fees,
             net_pnl_usd=net_pnl,
-            roi_on_margin_ratio=roi_on_margin,
+            trade_roi_ratio=trade_roi,
             exit_reason=reason,
             entry_order_type=pos.entry_order_type,
         )
@@ -415,7 +379,7 @@ class PaperExecutionBroker(ExecutionBroker):
             self.on_trade_event(
                 f"📤 <b>[PAPER] CLOSE {sym} {pos.side}</b> (<code>{reason}</code>)\n"
                 f"In: <code>{pos.entry_price:.6g}</code> → Out: <code>{exit_px:.6g}</code>\n"
-                f"Net PnL: <b>${net_pnl:+.2f}</b> ({roi_on_margin * 100.0:+.1f}% margin) | "
+                f"Net PnL: <b>${net_pnl:+.2f}</b> ({trade_roi * 100.0:+.2f}% notional) | "
                 f"Equity: <code>${self.get_equity_usd():,.2f}</code>"
             )
         self.logger.info(

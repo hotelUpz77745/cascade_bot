@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: API/BINANCE/discovery.py
-# ROLE: Cached Futures∩Spot universe discovery (volume_filter $20M or static_list top-100) + active-trade retention
+# ROLE: Cached Futures∩Spot universe discovery (volume_filter $20M, top100, or explicit) + active-trade retention
 # ============================================================
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from CORE.models import SymbolSpec
 class BinanceUniverseDiscovery:
     """
     Discovers tradable symbols present on BOTH Binance USD-M Futures and Binance Spot:
-    - supports two config-driven modes: 'volume_filter' (24h quoteVolume >= $20M, cached 1-7d)
-      and 'static_list' (CFG/top100_symbols.json);
+    - supports three slot-level sources: 'volume_filter' (24h quoteVolume >= $20M, cached 1-7d),
+      'top100' (CFG/top100_symbols.json), and 'explicit' (non-empty custom list);
     - persists filtered universe into CACHE/filtered_symbols_cache.json for multi-restart reuse;
     - strictly retains any coin with active open positions/pending orders during cache rollover.
     """
@@ -37,9 +37,6 @@ class BinanceUniverseDiscovery:
         self.public = public_client
         self.state_root = Path(state_root)
         self._now_fn = now_fn
-        self.mode: str = str(discovery_cfg["mode"]).lower().strip()
-        if self.mode not in ("volume_filter", "static_list"):
-            raise ValueError(f"Unsupported discovery.mode: {self.mode}")
 
         self.static_symbols_path: Path = self._resolve_path(str(discovery_cfg["static_symbols_file"]))
         self.quote_asset: str = str(discovery_cfg["quote_asset"]).upper().strip()
@@ -155,29 +152,33 @@ class BinanceUniverseDiscovery:
             },
         )
 
-    def _cache_signature(self) -> Dict[str, Any]:
+    def _cache_signature(self, source: str) -> Dict[str, Any]:
         return {
-            "mode": self.mode,
+            "source": source,
             "quote_asset": self.quote_asset,
             "top_n_symbols": self.top_n_symbols,
             "min_daily_volume_usdt": self.min_daily_volume_usdt,
             "max_daily_volume_usdt": self.max_daily_volume_usdt,
         }
 
-    def is_universe_cache_expired(self) -> bool:
+    def is_universe_cache_expired(self, source: str = "volume_filter") -> bool:
         if not self.universe_cache_path.exists():
             return True
         try:
             payload = json.loads(self.universe_cache_path.read_text(encoding="utf-8"))
-            if payload.get("signature") != self._cache_signature():
+            if payload.get("signature") != self._cache_signature(source):
                 return True
             age_sec = self._now_fn() - float(payload["updated_ts"])
             return age_sec > self.universe_cache_ttl_sec
         except Exception:
             return True
 
-    def load_cached_universe(self, exclude_extra: Optional[Set[str]] = None) -> Optional[List[str]]:
-        if self.is_universe_cache_expired():
+    def load_cached_universe(
+        self,
+        source: str = "volume_filter",
+        exclude_extra: Optional[Set[str]] = None,
+    ) -> Optional[List[str]]:
+        if self.is_universe_cache_expired(source=source):
             return None
         try:
             payload = json.loads(self.universe_cache_path.read_text(encoding="utf-8"))
@@ -188,13 +189,19 @@ class BinanceUniverseDiscovery:
             self.logger.warning(f"[DISCOVERY] Failed to load cached universe: {exc}")
             return None
 
-    def save_cached_universe(self, symbols: List[str], volumes: Optional[Dict[str, float]] = None) -> None:
+    def save_cached_universe(
+        self,
+        symbols: List[str],
+        *,
+        source: str = "volume_filter",
+        volumes: Optional[Dict[str, float]] = None,
+    ) -> None:
         self._atomic_write(
             self.universe_cache_path,
             {
                 "updated_ts": self._now_fn(),
                 "ttl_sec": self.universe_cache_ttl_sec,
-                "signature": self._cache_signature(),
+                "signature": self._cache_signature(source),
                 "count": len(symbols),
                 "symbols": list(symbols),
                 "volumes_24h_usdt": {s: round(float(volumes[s]), 2) for s in symbols if volumes and s in volumes},
@@ -247,20 +254,25 @@ class BinanceUniverseDiscovery:
 
     async def discover(
         self,
-        explicit_symbols: Optional[List[str]] = None,
+        source: str = "volume_filter",
         *,
+        explicit_symbols: Optional[List[str]] = None,
         exclude_extra: Optional[Set[str]] = None,
         force_refresh: bool = False,
     ) -> Tuple[List[str], Dict[str, SymbolSpec]]:
+        src = str(source).lower().strip()
+        if src not in ("volume_filter", "top100", "explicit"):
+            raise ValueError(f"Unsupported discovery source: {source}")
+
         blocked = self.exclude_symbols | ({s.upper() for s in exclude_extra} if exclude_extra else set())
         cached_specs = self.load_cached_specs()
 
         # Fast path: reuse valid cached universe + specs without hitting Binance REST
-        if not explicit_symbols and not force_refresh and cached_specs is not None:
-            cached_syms = self.load_cached_universe(exclude_extra=exclude_extra)
+        if src == "volume_filter" and not force_refresh and cached_specs is not None:
+            cached_syms = self.load_cached_universe(source="volume_filter", exclude_extra=exclude_extra)
             if cached_syms:
                 self.logger.info(
-                    f"[DISCOVERY] Reused cached universe ({len(cached_syms)} symbols, mode={self.mode})"
+                    f"[DISCOVERY] Reused cached universe ({len(cached_syms)} symbols, source=volume_filter)"
                 )
                 return cached_syms, cached_specs
 
@@ -268,8 +280,8 @@ class BinanceUniverseDiscovery:
         spot_raw = await self.public.get_spot_exchange_info()
         if futures_raw is None or spot_raw is None:
             specs = cached_specs or {}
-            fallback = explicit_symbols or (self.load_static_symbols() if self.mode == "static_list" else [])
-            clean = [s.upper().strip() for s in fallback if s.upper().strip() not in blocked]
+            fallback = explicit_symbols if src == "explicit" else (self.load_static_symbols() if src == "top100" else [])
+            clean = [s.upper().strip() for s in (fallback or []) if s.upper().strip() not in blocked]
             self.logger.warning(f"[DISCOVERY] REST unavailable; fallback symbols={len(clean)}")
             return clean, specs
 
@@ -294,17 +306,16 @@ class BinanceUniverseDiscovery:
 
         eligible = futures_active.intersection(spot_active) - blocked
 
-        if explicit_symbols:
-            selected = [s.upper().strip() for s in explicit_symbols if s.upper().strip() in eligible]
+        if src == "explicit":
+            selected = [s.upper().strip() for s in (explicit_symbols or []) if s.upper().strip() in eligible]
             self.logger.info(f"[DISCOVERY] Explicit symbols validated against Futures∩Spot: {len(selected)}")
             return selected, specs
 
-        if self.mode == "static_list":
+        if src == "top100":
             preset = self.load_static_symbols()
             selected = [s for s in preset if s in eligible]
-            self.save_cached_universe(selected)
             self.logger.info(
-                f"[DISCOVERY] Static top-100 list validated against Futures∩Spot: {len(selected)}/{len(preset)}"
+                f"[DISCOVERY] Static top100 list validated against Futures∩Spot: {len(selected)}/{len(preset)}"
             )
             return selected, specs
 
@@ -328,7 +339,7 @@ class BinanceUniverseDiscovery:
 
         ranked.sort(key=lambda pair: pair[1], reverse=True)
         selected = [sym for sym, _ in ranked[: self.top_n_symbols]]
-        self.save_cached_universe(selected, volumes=volumes)
+        self.save_cached_universe(selected, source="volume_filter", volumes=volumes)
         self.logger.info(
             f"[DISCOVERY] Filtered & cached universe: {len(selected)} symbols "
             f"(min_vol=${self.min_daily_volume_usdt:,.0f}, ttl={self.universe_cache_ttl_sec/86400.0:.1f}d)"

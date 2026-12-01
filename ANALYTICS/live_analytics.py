@@ -33,12 +33,11 @@ class LiveAnalyticsManager:
         "qty",
         "entry_price",
         "exit_price",
-        "margin_usd",
-        "leverage",
+        "notional_usd",
         "gross_pnl_usd",
         "fees_usd",
         "net_pnl_usd",
-        "roi_on_margin_pct",
+        "trade_roi_pct",
         "hold_sec",
         "exit_reason",
         "equity_after_usd",
@@ -109,8 +108,8 @@ class LiveAnalyticsManager:
             "gross_losses_usd": 0.0,
             "profit_factor": 0.0,
             "avg_trade_pnl_usd": 0.0,
-            "avg_margin_roi_pct": 0.0,
-            "_sum_margin_roi_pct": 0.0,
+            "avg_trade_roi_pct": 0.0,
+            "_sum_trade_roi_pct": 0.0,
             "hold_min_sec": None,
             "hold_avg_sec": 0.0,
             "hold_max_sec": 0.0,
@@ -173,8 +172,7 @@ class LiveAnalyticsManager:
             else:
                 shorts += 1
             px = float(last_prices.get(sym, pos.entry_price))
-            raw = (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
-            unr += max(-pos.margin_usd, raw)
+            unr += (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
 
         self.state["open_longs"] = longs
         self.state["open_shorts"] = shorts
@@ -203,9 +201,9 @@ class LiveAnalyticsManager:
         st["profit_factor"] = round(wins / losses, 2) if losses > 0.0 else (round(wins, 2) if wins > 0.0 else 0.0)
         st["avg_trade_pnl_usd"] = round(float(st["realized_pnl_usd"]) / max(1, total), 4)
 
-        margin_roi_pct = trade.roi_on_margin_ratio * 100.0
-        st["_sum_margin_roi_pct"] = round(float(st["_sum_margin_roi_pct"]) + margin_roi_pct, 4)
-        st["avg_margin_roi_pct"] = round(float(st["_sum_margin_roi_pct"]) / max(1, total), 2)
+        trade_roi_pct = trade.trade_roi_ratio * 100.0
+        st["_sum_trade_roi_pct"] = round(float(st["_sum_trade_roi_pct"]) + trade_roi_pct, 4)
+        st["avg_trade_roi_pct"] = round(float(st["_sum_trade_roi_pct"]) / max(1, total), 2)
 
         hold_sec = max(0.0, (trade.exit_ts_ms - trade.entry_ts_ms) / 1000.0)
         st["_sum_hold_sec"] = round(float(st["_sum_hold_sec"]) + hold_sec, 3)
@@ -253,12 +251,11 @@ class LiveAnalyticsManager:
                     round(trade.qty, 8),
                     round(trade.entry_price, 8),
                     round(trade.exit_price, 8),
-                    round(trade.margin_usd, 2),
-                    trade.leverage,
+                    round(trade.notional_usd, 2),
                     round(trade.gross_pnl_usd, 4),
                     round(trade.fees_usd, 4),
                     round(trade.net_pnl_usd, 4),
-                    round(trade.roi_on_margin_ratio * 100.0, 2),
+                    round(trade.trade_roi_ratio * 100.0, 2),
                     round(hold_sec, 1),
                     trade.exit_reason,
                     round(equity_after, 4),
@@ -291,7 +288,7 @@ class LiveAnalyticsManager:
             f"Trades Total  : {st['trades_total']} (Wins: {st['winning_trades']} | Losses: {st['losing_trades']})",
             f"Winrate       : {st['winrate_pct']:.2f}% | Profit Factor: {st['profit_factor']:.2f}",
             f"Total Fees    : -${abs(st['total_fees_usd']):.4f}",
-            f"Avg Trade PnL : ${st['avg_trade_pnl_usd']:+.4f} (Avg Margin ROI: {st['avg_margin_roi_pct']:+.2f}%)",
+            f"Avg Trade PnL : ${st['avg_trade_pnl_usd']:+.4f} (Avg Trade ROI: {st['avg_trade_roi_pct']:+.2f}%)",
             f"Best / Worst  : ${st['best_trade_usd']:+.4f} / ${st['worst_trade_usd']:+.4f}",
             f"Hold Sec      : min={hold_min}s | avg={st['hold_avg_sec']}s | max={st['hold_max_sec']}s",
             f"Exit Reasons  : {json.dumps(st['exit_reasons'], ensure_ascii=False)}",

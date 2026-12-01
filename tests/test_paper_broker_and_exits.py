@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: tests/test_paper_broker_and_exits.py
-# ROLE: Unit and integration tests for Hedge PaperExecutionBroker, 4 side modes, exits, liquidation, and recovery
+# ROLE: Unit and integration tests for Hedge PaperExecutionBroker, 4 side modes, pure notional sizing, exits, and recovery
 # ============================================================
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(brk_b2.has_open_position("SUIUSDT", "LONG"))
             self.assertTrue(brk_b2.has_open_position("SUIUSDT", "SHORT"))
 
-    async def test_limit_ioc_hunter_tp_isolated_liquidation_and_ttl(self) -> None:
+    async def test_limit_ioc_hunter_tp_stop_loss_and_ttl(self) -> None:
         passport = StrategyPassport.from_dict(self.ioc_raw)
         engine = CascadeExitEngine(passport, qty_zero_epsilon=1e-8)
 
@@ -166,26 +166,37 @@ class TestPaperBrokerAndExits(unittest.IsolatedAsyncioTestCase):
             depth = DepthSnapshot("SUIUSDT", [(97.95, 20.0)], [(98.00, 10.0), (98.05, 10.0)], self.t0)
             plan = engine.build_entry_plan(self._make_signal("LONG"), depth, self.spec, self.slot_cfg)
             assert plan is not None
+            # 100.0 / 98.0 = 1.0204 -> quantized to step_size=0.1 -> qty=1.0, notional=98.0 <= order_size_usd
+            self.assertAlmostEqual(plan.qty, 1.0, places=4)
+            self.assertAlmostEqual(plan.notional_usd, 98.0, places=4)
+            self.assertLessEqual(plan.notional_usd, self.slot_cfg.order_size_usd)
             ok, status = await broker.submit_entry(plan, depth)
             self.assertTrue(ok)
             self.assertEqual(status, "FILLED_IOC")
 
             pos = broker.get_open_position("SUIUSDT", "LONG")
             assert pos is not None
+            self.assertAlmostEqual(pos.qty * pos.entry_price, pos.notional_usd, places=4)
             tp = pos.take_profit or 100.0
             broker.on_depth_update(DepthSnapshot("SUIUSDT", [(tp + 0.15, 2.0), (tp + 0.05, 5.0)], [(tp + 0.25, 5.0)], self.t0 + 5000))
             _, closed_tp = await broker.evaluate_maintenance(self.t0 + 5000)
             self.assertEqual(len(closed_tp), 1)
             self.assertEqual(closed_tp[0].exit_reason, "TAKE_PROFIT_HUNTER")
+            self.assertGreater(closed_tp[0].trade_roi_ratio, 0.0)
 
-            # Isolated Liquidation cap at -$10.00
+            # Stop-Loss trigger on sharp drop (pure notional PnL, no synthetic liquidation)
             bal_before = broker.balance_usd
             await broker.submit_entry(plan, depth)
-            broker.on_depth_update(DepthSnapshot("SUIUSDT", [(50.0, 50.0)], [(50.1, 50.0)], self.t0 + 9000))
-            _, closed_liq = await broker.evaluate_maintenance(self.t0 + 9000)
-            self.assertEqual(closed_liq[0].exit_reason, "ISOLATED_LIQUIDATION")
-            self.assertAlmostEqual(closed_liq[0].net_pnl_usd, -10.0, places=5)
-            self.assertAlmostEqual(broker.balance_usd, bal_before - 10.0, places=5)
+            pos_sl = broker.get_open_position("SUIUSDT", "LONG")
+            assert pos_sl is not None and pos_sl.stop_loss is not None
+            sl_drop = pos_sl.stop_loss - 0.15
+            broker.on_depth_update(DepthSnapshot("SUIUSDT", [(sl_drop - 0.01, 50.0)], [(sl_drop + 0.01, 50.0)], self.t0 + 9000))
+            _, closed_sl = await broker.evaluate_maintenance(self.t0 + 9000)
+            self.assertEqual(len(closed_sl), 1)
+            self.assertEqual(closed_sl[0].exit_reason, "STOP_LOSS")
+            self.assertLess(closed_sl[0].net_pnl_usd, 0.0)
+            self.assertLess(closed_sl[0].trade_roi_ratio, 0.0)
+            self.assertAlmostEqual(broker.balance_usd, bal_before + closed_sl[0].net_pnl_usd, places=5)
 
             # TTL close after max_hold_ms
             await broker.submit_entry(plan, depth)

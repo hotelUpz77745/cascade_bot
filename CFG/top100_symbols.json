@@ -1,5 +1,5 @@
 {
-  "description": "Статический пресет топ-100 ликвидных альткоинов Binance (Futures ∩ Spot, без мейджоров и стейблов) для режима discovery.mode = 'static_list'",
+  "description": "Статический пресет топ-100 ликвидных альткоинов Binance (Futures ∩ Spot, без мейджоров и стейблов) для значения symbols = 'top100' в слоте CFG/app.json",
   "symbols": [
     "XRPUSDT", "DOGEUSDT", "ADAUSDT", "SUIUSDT", "LINKUSDT", "AVAXUSDT", "TRXUSDT", "XLMUSDT", "TONUSDT", "HBARUSDT",
     "SHIBUSDT", "BCHUSDT", "DOTUSDT", "LTCUSDT", "UNIUSDT", "PEPEUSDT", "NEARUSDT", "APTUSDT", "ICPUSDT", "AAVEUSDT",

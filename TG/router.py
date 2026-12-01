@@ -87,7 +87,7 @@ class CascadeTelegramRouter:
                     "",
                     f"🎯 <b>Слот #1:</b> <code>{slot.slot_cfg.slot_id}</code> "
                     f"({slot.passport.execution.entry_order_type} | sides=<code>{slot.passport.sides.mode}</code>)",
-                    f"Изолирка: <code>${slot.slot_cfg.margin_per_trade_usd:.2f}</code> × <code>{slot.slot_cfg.leverage}x</code>",
+                    f"Сайз: <code>${slot.slot_cfg.order_size_usd:.2f}</code> | Источник: <code>{slot.slot_cfg.symbols_source}</code>",
                     f"Equity: <b>${eq:,.2f}</b> | Открыто ног: <b>{len(open_pos)}/{slot.slot_cfg.max_open_positions}</b> "
                     f"| Pending: <code>{pending_cnt}</code>",
                     f"CascadeRecorder: <code>{slot.recorder.recorded_count}</code> заверш. / "
@@ -139,7 +139,7 @@ class CascadeTelegramRouter:
             f"Сделок: <b>{st['trades_total']}</b> | WR: <b>{st['winrate_pct']:.1f}%</b> | "
             f"PF: <b>{st['profit_factor']:.2f}</b>\n"
             f"Комиссии: <code>-${abs(st['total_fees_usd']):.4f}</code> | "
-            f"Ср. ROI маржи: <code>{st['avg_margin_roi_pct']:+.1f}%</code>\n"
+            f"Ср. ROI сделки: <code>{st['avg_trade_roi_pct']:+.2f}%</code>\n"
             f"Удержание (с): min <code>{hold_min}</code> / avg <code>{st['hold_avg_sec']}</code> / max <code>{st['hold_max_sec']}</code>\n"
             f"Лучшая: <code>${st['best_trade_usd']:+.2f}</code> | Худшая: <code>${st['worst_trade_usd']:+.2f}</code>\n"
             f"Открыто: <b>{open_cnt}</b> (<code>{st['open_longs']}L / {st['open_shorts']}S</code>)"

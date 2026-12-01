@@ -72,7 +72,6 @@ class ExecutionConfig:
     volatility_discount_ratio: float
     maker_fee_rate: float
     taker_fee_rate: float
-    maintenance_margin_ratio: float
 
 
 @dataclass(frozen=True)
@@ -160,7 +159,6 @@ class StrategyPassport:
                 volatility_discount_ratio=float(exe_r["volatility_discount_ratio"]),
                 maker_fee_rate=float(exe_r["maker_fee_rate"]),
                 taker_fee_rate=float(exe_r["taker_fee_rate"]),
-                maintenance_margin_ratio=float(exe_r["maintenance_margin_ratio"]),
             ),
             exit=ExitConfig(
                 tp_anchor_mode=str(ext_r["tp_anchor_mode"]).upper().strip(),
@@ -211,28 +209,44 @@ class SlotConfig:
     passport_filename: str
     start_balance_usd: float
     max_open_positions: int
-    margin_per_trade_usd: float
-    leverage: int
+    order_size_usd: float
     min_order_notional_usd: float
-    symbols: List[str]
+    symbols_source: str  # "volume_filter" | "top100" | "explicit"
+    explicit_symbols: List[str]
 
     @classmethod
     def from_dict(cls, slot_id: str, raw: Dict[str, Any]) -> "SlotConfig":
+        raw_syms = raw["symbols"]
+        if isinstance(raw_syms, str):
+            source = raw_syms.lower().strip()
+            if source not in ("volume_filter", "top100"):
+                raise ValueError(
+                    f"Slot '{slot_id}': symbols string must be 'volume_filter' or 'top100', got '{raw_syms}'"
+                )
+            explicit: List[str] = []
+        elif isinstance(raw_syms, list):
+            explicit = [str(s).upper().strip() for s in raw_syms if isinstance(s, str) and s.strip()]
+            if not explicit:
+                raise ValueError(
+                    f"Slot '{slot_id}': empty symbols list [] is forbidden; specify 'volume_filter', 'top100', or non-empty ticker list"
+                )
+            source = "explicit"
+        else:
+            raise ValueError(f"Slot '{slot_id}': symbols must be a string ('volume_filter'|'top100') or non-empty list")
+
         cfg = cls(
             slot_id=str(slot_id),
             enabled=bool(raw["enabled"]),
             passport_filename=str(raw["passport"]),
             start_balance_usd=float(raw["start_balance_usd"]),
             max_open_positions=int(raw["max_open_positions"]),
-            margin_per_trade_usd=float(raw["margin_per_trade_usd"]),
-            leverage=int(raw["leverage"]),
+            order_size_usd=float(raw["order_size_usd"]),
             min_order_notional_usd=float(raw["min_order_notional_usd"]),
-            symbols=[str(s).upper().strip() for s in raw["symbols"]],
+            symbols_source=source,
+            explicit_symbols=explicit,
         )
-        if cfg.leverage < 1:
-            raise ValueError(f"Slot '{slot_id}': leverage must be >= 1")
-        if cfg.margin_per_trade_usd <= 0.0:
-            raise ValueError(f"Slot '{slot_id}': margin_per_trade_usd must be > 0")
+        if cfg.order_size_usd <= 0.0:
+            raise ValueError(f"Slot '{slot_id}': order_size_usd must be > 0")
         if cfg.max_open_positions < 1:
             raise ValueError(f"Slot '{slot_id}': max_open_positions must be >= 1")
         return cfg

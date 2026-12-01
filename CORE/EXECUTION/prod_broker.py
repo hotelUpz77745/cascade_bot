@@ -1,6 +1,6 @@
 # ============================================================
 # FILE: CORE/EXECUTION/prod_broker.py
-# ROLE: Prod-ready Hedge-mode Binance Futures ExecutionBroker (ISOLATED + positionSide + dry_run)
+# ROLE: Prod-ready Hedge-mode Binance Futures ExecutionBroker (pure notional order_size_usd, no leverage override)
 # ============================================================
 
 from __future__ import annotations
@@ -29,8 +29,8 @@ from CORE.models import (
 
 class ProdExecutionBroker(ExecutionBroker):
     """
-    Production Binance USD-M Futures Hedge broker implementing ExecutionBroker:
-    - enforces account HEDGE mode (dualSidePosition=true) + per-symbol ISOLATED margin & leverage;
+    Production Binance USD-M Futures Hedge broker operating purely by notional size:
+    - enforces account HEDGE mode (dualSidePosition=true); NEVER modifies user's exchange leverage;
     - sends explicit positionSide='LONG'|'SHORT' on every entry & exit (never reduceOnly);
     - enforces passport.sides.mode ('single'|'both'|'long_only'|'short_only') and dry_run lock.
     """
@@ -61,7 +61,6 @@ class ProdExecutionBroker(ExecutionBroker):
         self.last_depths: Dict[str, DepthSnapshot] = {}
         self.last_prices: Dict[str, float] = {}
         self._hedge_mode_ready: bool = False
-        self._isolated_ready: Set[str] = set()
 
     def restore_and_sync(self, symbols: Sequence[str]) -> int:
         meta = self.runtime_store.load_slot_meta(self.slot_cfg.slot_id, self.start_balance_usd)
@@ -141,8 +140,7 @@ class ProdExecutionBroker(ExecutionBroker):
         unr = 0.0
         for (sym, _side), pos in self.positions.items():
             px = self.last_prices.get(sym, pos.entry_price)
-            raw_pnl = (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
-            unr += max(-pos.margin_usd, raw_pnl)
+            unr += (px - pos.entry_price) * pos.qty if pos.side == "LONG" else (pos.entry_price - px) * pos.qty
         return max(0.0, self.balance_usd + unr)
 
     def on_depth_update(self, depth: DepthSnapshot) -> None:
@@ -156,25 +154,14 @@ class ProdExecutionBroker(ExecutionBroker):
         self.last_prices[trade.symbol.upper()] = trade.price
         return []
 
-    async def _ensure_hedge_and_isolated(self, symbol: str) -> bool:
-        if not self._hedge_mode_ready:
-            res_h = await self.rest.set_position_mode_hedge()
-            if not res_h.success:
-                self.logger.error(f"[PROD] Failed HEDGE position mode setup: {res_h.error_msg}")
-                return False
-            self._hedge_mode_ready = True
-
-        if symbol in self._isolated_ready:
+    async def _ensure_hedge_mode(self) -> bool:
+        if self._hedge_mode_ready:
             return True
-        res_m = await self.rest.set_isolated_margin(symbol)
-        if not res_m.success:
-            self.logger.error(f"[PROD] Failed ISOLATED margin on {symbol}: {res_m.error_msg}")
+        res_h = await self.rest.set_position_mode_hedge()
+        if not res_h.success:
+            self.logger.error(f"[PROD] Failed HEDGE position mode setup: {res_h.error_msg}")
             return False
-        res_l = await self.rest.set_leverage(symbol, self.slot_cfg.leverage)
-        if not res_l.success:
-            self.logger.error(f"[PROD] Failed leverage {self.slot_cfg.leverage}x on {symbol}: {res_l.error_msg}")
-            return False
-        self._isolated_ready.add(symbol)
+        self._hedge_mode_ready = True
         return True
 
     async def submit_entry(self, plan: OrderPlan, depth: Optional[DepthSnapshot]) -> Tuple[bool, str]:
@@ -183,8 +170,8 @@ class ProdExecutionBroker(ExecutionBroker):
             return False, f"SIDE_BLOCKED:{self.passport.sides.mode}"
         if (len(self.positions) + len(self.pending_orders)) >= self.slot_cfg.max_open_positions:
             return False, "MAX_OPEN_POSITIONS"
-        if not await self._ensure_hedge_and_isolated(sym):
-            return False, "MARGIN_SETUP_FAILED"
+        if not await self._ensure_hedge_mode():
+            return False, "HEDGE_SETUP_FAILED"
 
         order_side = "BUY" if plan.side == "LONG" else "SELL"
         res = await self.rest.place_order(
@@ -211,8 +198,7 @@ class ProdExecutionBroker(ExecutionBroker):
                 order_type=plan.order_type,
                 qty=plan.qty,
                 limit_price=plan.limit_price,
-                margin_usd=plan.margin_usd,
-                leverage=plan.leverage,
+                notional_usd=plan.notional_usd,
                 stop_loss=plan.stop_loss,
                 take_profit=plan.take_profit,
                 created_ts_ms=plan.signal_ts_ms,
@@ -231,19 +217,15 @@ class ProdExecutionBroker(ExecutionBroker):
             if plan.order_type == "POST_ONLY_LIMIT"
             else self.passport.execution.taker_fee_rate
         )
-        entry_fee = (exec_qty * avg_px) * fee_rate
-        liq_px = CascadeExitEngine.calc_isolated_liquidation_price(
-            avg_px, plan.side, plan.leverage, self.passport.execution.maintenance_margin_ratio
-        )
+        notional_usd = exec_qty * avg_px
+        entry_fee = notional_usd * fee_rate
         self.positions[key] = OpenPosition(
             symbol=sym,
             side=plan.side,
             qty=exec_qty,
             entry_price=avg_px,
             entry_ts_ms=plan.signal_ts_ms,
-            margin_usd=plan.margin_usd,
-            leverage=plan.leverage,
-            liquidation_price=liq_px,
+            notional_usd=notional_usd,
             stop_loss=plan.stop_loss,
             take_profit=plan.take_profit,
             breakeven_activated=False,
@@ -312,14 +294,13 @@ class ProdExecutionBroker(ExecutionBroker):
             exit_price=exit_px,
             entry_ts_ms=pos.entry_ts_ms,
             exit_ts_ms=ts_ms,
-            margin_usd=pos.margin_usd,
-            leverage=pos.leverage,
+            notional_usd=pos.notional_usd,
             stop_loss=pos.stop_loss,
             take_profit=pos.take_profit,
             gross_pnl_usd=gross,
             fees_usd=pos.entry_fee_usd + exit_fee,
             net_pnl_usd=net,
-            roi_on_margin_ratio=net / max(1e-9, pos.margin_usd),
+            trade_roi_ratio=net / max(1e-9, pos.notional_usd),
             exit_reason=reason,
             entry_order_type=pos.entry_order_type,
         )

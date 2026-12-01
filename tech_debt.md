@@ -42,7 +42,7 @@
 4. **Честная бумажная торговля (без иллюзий `PapperSpread`):**
    - Для `POST_ONLY_LIMIT` (мейкер-комиссия `0.0002`): виртуальный лимитный ордер ставится в очередь с TTL (`entry_ttl_ms`) и считается исполненным **только если последующий живой `aggTrade` реально пробил цену лимитки** (strict trade-through).
    - Для `LIMIT_IOC` (тейкер-комиссия `0.0005`): исполнение симулируется через Numba VWAP (`calc_execution_qty_limit_jit`) по реальным уровням L2 стакана `depth10@100ms` с учётом `entry_slip_ratio`.
-   - Для изолированной маржи (\$10/сделка): симулируется **реальная цена ликвидации изолированной маржи**, чтобы бумага не скрывала хвостовые риски.
+   - **Чистый сайзинг по номиналу (`order_size_usd`, без плеч):** Бот оперирует строго размером сделки в USDT (`order_size_usd = 100.0`, без синтетических расчётов маржи и ликвидации) и **никогда не меняет биржевое плечо** пользователя (`10x`/`20x` на аккаунте остаются под контролем трейдера).
 5. **Встроенный рекордер исходов каскадов (`CascadeRecorder`):** Параллельно с бумажными сделками каждый задетектированный каскад логируется в CSV с форвард-срезом цены через `+5s / +15s / +60s / +180s` для независимой статистической проверки EV.
 
 ---
@@ -56,16 +56,16 @@
 ### ADR-003: Обязательность `!forceOrder@arr` (`min_liq_usd = 5000.0`)
 - По решению Тим Лида («надёжнее и безопасней») в обоих паспортах зафиксирован порог `min_liq_usd: 5000.0`, гарантирующий подтверждение реальных принудительных ликвидаций биржи, а не обычных маркет-продаж кита на новостях.
 
-### ADR-004: Изоляция Paper и Prod (`ExecutionBroker` ABC)
+### ADR-004: Изоляция Paper и Prod (`ExecutionBroker` ABC) и чистый сайзинг без плеч
 - **Решение (по образцу `MarioBot` / `MarioPaper` и `HRON_3`):** Единый абстрактный контракт `CORE/EXECUTION/base_broker.py` с ключами `(symbol, side)`:
-  - `PaperExecutionBroker` (`mode = "PAPER"`): виртуальный баланс, честный L2 VWAP / strict trade-through налив, изолированная маржа с ликвидацией, атомарный `RuntimeStateStore` (`CFG/runtime/<slot_id>/<sym>.json` с блоками `LONG`/`SHORT`).
-  - `ProdExecutionBroker` (`mode = "PROD"`): подключает `API/BINANCE/rest_client.py` (HMAC-SHA256, `HEDGE` `dualSidePosition=true`, `ISOLATED` margin, `leverage`, `POST_ONLY`/`LIMIT_IOC`/`MARKET`, предохранитель `dry_run: true`).
+  - `PaperExecutionBroker` (`mode = "PAPER"`): виртуальный баланс, честный L2 VWAP / strict trade-through налив, чистый номинальный сайз `order_size_usd` (без плеч), атомарный `RuntimeStateStore` (`CFG/runtime/<slot_id>/<sym>.json` с блоками `LONG`/`SHORT`).
+  - `ProdExecutionBroker` (`mode = "PROD"`): подключает `API/BINANCE/rest_client.py` (HMAC-SHA256, `HEDGE` `dualSidePosition=true`, `POST_ONLY`/`LIMIT_IOC`/`MARKET`, предохранитель `dry_run: true`). Бот **не трогает плечо и тип маржи** на бирже — плечо остаётся таким, как выставлено у пользователя.
   - Переход на прод сводится к переключению `app.mode = "PROD"`, `binance.dry_run = false` и заполнению ключей в `.env`.
 
 ### ADR-005: Единая конфигурационная фабрика (`CFG/`)
 - По образцу `HRON_3/cron3` и `MarioPaper`:
-  - `CFG/app.json` — системные настройки (`PAPER`/`PROD`, логирование, Telegram, Discovery, Anti-Delisting, Binance URLs/таймауты, A/B-слоты стратегий).
-  - `CFG/strategies/cascade_climax_ioc_v1.json` (активный по умолчанию) и `CFG/strategies/cascade_climax_maker_v1.json` (резервный A/B-слот) — паспорта стратегий (окна в `_ms`, пороги в `_ratio`/`_rate`).
+  - `CFG/app.json` — системные настройки (`PAPER`/`PROD`, логирование, Telegram, Discovery, Anti-Delisting, Binance URLs/таймауты, A/B-слоты стратегий с явным `order_size_usd` и `symbols`).
+  - `CFG/strategies/cascade_climax_ioc_v1.json` (активный по умолчанию: `LIMIT_IOC`) и `CFG/strategies/cascade_climax_maker_v1.json` (резервный A/B-слот: `POST_ONLY_LIMIT`) — паспорта стратегий (окна в `_ms`, пороги в `_ratio`/`_rate`).
   - `CFG/top100_symbols.json` — статический пресет топ-100 альтов; `CACHE/filtered_symbols_cache.json` — персистентный кэш фильтра ≥ \$20M.
   - `CFG/runtime/<slot_id>/` — пер-символьный атомарный JSON-рантайм для 100% выживания при рестартах.
 
@@ -74,10 +74,11 @@
 - Внутренний учёт позиций, ордеров и `RuntimeStateStore` ведётся по ключу `(symbol, side)`.
 - Паспорт стратегии поддерживает переключатель `sides.mode`: `single` (по умолчанию: разрешены обе стороны, но одновременно по монете не более 1 ноги), `both` (одновременный хедж `LONG + SHORT` по одной монете), `long_only`, `short_only`.
 
-### ADR-007: Режимы вселенной монет (`volume_filter` ≥ \$20M vs `static_list` Топ-100) и защита активных сделок
-- Поддержаны два режима `discovery.mode`:
-  1. `volume_filter` (по умолчанию): пересечение `Futures ∩ Spot` с фильтром `min_daily_volume_usdt: 20_000_000` (как в Хроне) и персистентным кэшем `CACHE/filtered_symbols_cache.json` (`universe_cache_ttl_sec`: 1–7 суток, стартово 3 суток = `259200.0`).
-  2. `static_list`: статический пресет `CFG/top100_symbols.json` (первая сотня альтов Binance).
+### ADR-007: Явный источник монет в слоте (`"symbols": "volume_filter" | "top100" | [...]`) и защита активных сделок
+- В каждом слоте `active_strategies.<slot>.symbols` источник монет задаётся **явно** (пустой массив `[]` запрещён — fail-fast `ValueError`):
+  1. `"volume_filter"` (по умолчанию): пересечение `Futures ∩ Spot` с фильтром `min_daily_volume_usdt: 20_000_000` (как в Хроне) и персистентным кэшем `CACHE/filtered_symbols_cache.json` (`universe_cache_ttl_sec`: 1–7 суток, стартово 3 суток = `259200.0`).
+  2. `"top100"`: статический пресет `CFG/top100_symbols.json` (первая сотня альтов Binance).
+  3. Непустой список тикеров `["SUIUSDT", "DOGEUSDT"]`: ручной белый список для точечной отладки.
 - **Инвариант Active-Trade Protection:** При истечении и пересборке кэша монета с открытой позицией или отложенным ордером **гарантированно остаётся в мониторинге WS-стримов и `ExitEngine`** до полного штатного закрытия (новые входы по выпавшей монете при этом запрещены).
 
 ### ADR-008: Двуконтурная система антиделистинга (порт из `HRON_3` / `MarioBot`)
@@ -94,9 +95,9 @@
 | **M1** | Инфраструктура, протокол, `.env`, `CFG/`, логи | `.env`, `.gitignore`, `CFG/app.json`, `CFG/top100_symbols.json`, `CFG/strategies/cascade_climax_{ioc,maker}_v1.json`, `consts.py`, `c_log.py` | Строгий доступ `['key']`, песочница для тестов, Windows-safe ротация логов, git init (`.env.example` удалён) | `DONE` |
 | **M2** | Сетевой слой Binance (Hedge REST + 4 WS + кэш Discovery) | `API/BINANCE/{validator,public,discovery,rest_client,cms_client,ws_depth_stream,ws_flow_stream,ws_spot_oracle}.py` | Hedge `positionSide`, пересечение `Futures ∩ Spot`, фильтр ≥ \$20M + кэш 1–7д + `top100_symbols.json` | `DONE` |
 | **M3** | Математическое ядро и 2-фазный Hedge-детектор климакса | `CORE/{models,config_models}.py`, `CORE/MATH/orderbook_math.py`, `CORE/SIGNAL/{market_state,climax_detector}.py` | Numba `@njit` VWAP/OBI/Hunter, O(1) deque-окна, 4 режима `sides.mode`, анти-скам фильтр спота | `DONE` |
-| **M4** | Исполнение (Paper + Prod Hedge), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Ключи `(symbol, side)`, L2 VWAP (`LIMIT_IOC`), strict trade-through (`POST_ONLY`), изолир. ликвидация, BE/Hunter/TTL | `DONE` |
+| **M4** | Исполнение (Paper + Prod Hedge), Выход и Рантайм | `CORE/EXECUTION/{base_broker,runtime_state_store,exit_engine,paper_broker,prod_broker}.py` | Ключи `(symbol, side)`, чистый номинал `order_size_usd` (без плеч), L2 VWAP (`LIMIT_IOC`), strict trade-through (`POST_ONLY`), BE/Hunter/TTL | `DONE` |
 | **M5** | Аналитика, CascadeRecorder, Антиделистинг, TG и Оркестратор | `ANALYTICS/*`, `CORE/SERVICES/delisting_detector.py`, `TG/*`, `CORE/orchestrator.py`, `main.py` | JSON/CSV/TXT/PNG, `+5s/+15s/+60s/+180s` рекордер, двуконтурный антиделистинг, Active-Trade Protection, aiogram 3 | `DONE` |
-| **M6** | Покрытие тестами и аудит Протокола Самсонова | `tests/test_*.py` (9 модулей, 30 тестов) | **30/30 OK** (`unittest discover`), макс. файл 520 строк (≤ 600), 0 инлайн-импортов, `.env` вне git | `DONE` |
+| **M6** | Покрытие тестами и аудит Протокола Самсонова | `tests/test_*.py` (9 модулей) | 100% PASS (`unittest discover`), все файлы ≤ 600 строк, 0 инлайн-импортов, `.env` вне git | `DONE` |
 | **M7** | Полевой бумажный прогон («с коробки» → Токио VPS, 5–7 дней) | Live Paper + `CascadeRecorder` | Сбор `cascade_events_*.csv` и `trades_ledger_*.csv`, калибровка порогов базиса/VWAP перед `PROD` | `READY_TO_RUN` |
 
 ---
@@ -106,7 +107,8 @@
 - [x] **A/B-слоты входа:** реализованы оба (`cascade_climax_ioc_paper` включён по умолчанию как наиболее правдоподобный для бумаги; `cascade_climax_maker_paper` в резерве).
 - [x] **Порог `!forceOrder@arr`:** зафиксирован безопасный `min_liq_usd: 5000.0`.
 - [x] **Hedge-архитектура и стороны:** биржевой и концептуальный HEDGE априори; в паспорте 4 режима `sides.mode` (`single`, `both`, `long_only`, `short_only`), стартово `single`.
-- [x] **Вселенная монет и кэш:** `volume_filter` (≥ \$20M, кэш `CACHE/filtered_symbols_cache.json` на 3 суток) + альтернативный `static_list` (`CFG/top100_symbols.json`) + защита активных позиций при перебое кэша.
+- [x] **Чистый сайзинг без плеч:** удалены `leverage`, `margin_per_trade_usd`, `maintenance_margin_ratio` — бот работает строго через `order_size_usd` (\$100.0 по умолчанию) и никогда не трогает плечи на аккаунте биржи.
+- [x] **Явный источник монет в слоте:** `"symbols": "volume_filter"` (≥ \$20M, кэш `CACHE/filtered_symbols_cache.json` на 3 суток) | `"top100"` (`CFG/top100_symbols.json`) | непустой список тикеров (пустой `[]` запрещён) + защита активных позиций при перебое кэша.
 - [x] **Антиделистинг:** внедрён двуконтурный детектор (порт `HRON_3` / `MarioBot`).
 - [ ] **Токен Telegram:** вставить `TG_TOKEN_PAPER` в `.env` перед запуском `python main.py`.
 - **Ожидаемая частота сделок на текущих жёстких порогах (запуск «с коробки»):** 0–1/сут в боковике, 1–4/сут в обычный день, 5–15 в шторм (кластерно). Если для ускорения сбора выборки в бумаге потребуется 5–15 сделок/сут, ослабить 3 порога в `cascade_climax_ioc_v1.json`: `min_basis_divergence_ratio` (`0.008 → 0.0035–0.0045`), `min_vwap_deviation_ratio` (`0.012 → 0.008`), `max_spot_move_ratio` (`0.015 → 0.025`).

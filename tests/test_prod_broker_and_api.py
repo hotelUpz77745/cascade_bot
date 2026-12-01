@@ -81,13 +81,15 @@ class TestProdBrokerAndApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured[0]["params"]["positionSide"], "LONG")
         self.assertNotIn("reduceOnly", captured[0]["params"])
 
-    async def test_prod_broker_dry_run_hedge_isolated_entry_and_close(self) -> None:
+    async def test_prod_broker_dry_run_hedge_entry_never_modifies_leverage(self) -> None:
         passport = StrategyPassport.from_dict(self.ioc_raw)
         slot_cfg = SlotConfig.from_dict(
             "cascade_climax_ioc_paper", self.app_cfg["active_strategies"]["cascade_climax_ioc_paper"]
         )
         rest = BinanceFuturesRestClient(self.app_cfg["binance"], api_key=None, api_secret=None)
         self.assertTrue(rest.dry_run)
+        rest.set_leverage = AsyncMock()  # type: ignore[method-assign]
+        rest.set_isolated_margin = AsyncMock()  # type: ignore[method-assign]
 
         with tempfile.TemporaryDirectory() as tmp:
             store = RuntimeStateStore(Path(tmp) / "runtime")
@@ -98,11 +100,10 @@ class TestProdBrokerAndApi(unittest.IsolatedAsyncioTestCase):
                 symbol="SUIUSDT",
                 side="LONG",
                 order_type="LIMIT_IOC",
-                qty=25.0,
+                qty=50.0,
                 limit_price=2.0,
                 entry_ref_price=2.0,
-                margin_usd=10.0,
-                leverage=5,
+                notional_usd=100.0,
                 stop_loss=1.98,
                 take_profit=2.05,
                 signal_ts_ms=1_700_000_000_000,
@@ -116,6 +117,8 @@ class TestProdBrokerAndApi(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok)
             self.assertEqual(status, "PROD_FILLED")
             self.assertTrue(broker._hedge_mode_ready)
+            rest.set_leverage.assert_not_called()
+            rest.set_isolated_margin.assert_not_called()
             self.assertTrue(broker.has_open_position("SUIUSDT", "LONG"))
 
             trade = await broker.submit_close("SUIUSDT", "LONG", "TAKE_PROFIT", target_price=2.05, now_ms=1_700_000_020_000)

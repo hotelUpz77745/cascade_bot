@@ -82,14 +82,12 @@
     "_desc_qty_zero_epsilon": "Численный эпсилон для защиты от остатков округления лотов (1e-8)"
   },
   "discovery": {
-    "mode": "volume_filter",
-    "_desc_mode": "Источник вселенной монет: 'volume_filter' (дневной фильтр 24ч объёма Futures ∩ Spot с кэшированием) | 'static_list' (статический список из static_symbols_file, например топ-100)",
     "static_symbols_file": "CFG/top100_symbols.json",
-    "_desc_static_symbols_file": "Путь к файлу статического списка монет (первая сотня Binance) для режима 'static_list'",
+    "_desc_static_symbols_file": "Путь к файлу статического списка монет (первая сотня Binance) для слотов с symbols='top100'",
     "quote_asset": "USDT",
     "_desc_quote_asset": "Котируемая валюта контрактов и спота ('USDT')",
     "top_n_symbols": 100,
-    "_desc_top_n_symbols": "Максимум топ-монет по 24ч объёму в режиме 'volume_filter' (100)",
+    "_desc_top_n_symbols": "Максимум топ-монет по 24ч объёму для слотов с symbols='volume_filter' (100)",
     "min_daily_volume_usdt": 20000000.0,
     "_desc_min_daily_volume_usdt": "Минимальный 24ч объём на Binance Futures в USDT (20000000.0 = $20M, по образцу фильтра Хрона)",
     "max_daily_volume_usdt": null,
@@ -194,7 +192,7 @@
     "_desc_cascade_forward_horizons_sec": "Горизонты форвард-замера цены после каждого каскада в секундах ([5, 15, 60, 180])"
   },
   "active_strategies": {
-    "_desc_ab_slots": "A/B слоты: 'cascade_climax_ioc_paper' (LIMIT_IOC + L2 VWAP + taker 0.05%) включён по умолчанию как наиболее правдоподобный для бумаги; 'cascade_climax_maker_paper' (POST_ONLY_LIMIT) готов к параллельному A/B-включению.",
+    "_desc_ab_slots": "A/B слоты: 'cascade_climax_ioc_paper' (LIMIT_IOC) включён по умолчанию как наиболее правдоподобный для бумаги; 'cascade_climax_maker_paper' (POST_ONLY_LIMIT) в резерве. Оперируем строго чистым номинальным сайзом order_size_usd без плеч в расчётах.",
     "cascade_climax_ioc_paper": {
       "enabled": true,
       "_desc_enabled": "Включён по умолчанию: наиболее честная и консервативная симуляция для бумаги (L2 VWAP + taker fee 0.05%)",
@@ -204,14 +202,12 @@
       "_desc_start_balance_usd": "Стартовый баланс слота в USDT (200.0 = $200)",
       "max_open_positions": 3,
       "_desc_max_open_positions": "Максимум одновременно открытых ног позиций по слоту (например, 3)",
-      "margin_per_trade_usd": 10.0,
-      "_desc_margin_per_trade_usd": "Фиксированная изолированная маржа риска на одну ногу в USDT (10.0 = $10 на изолирке)",
-      "leverage": 5,
-      "_desc_leverage": "Кредитное плечо изолированной позиции (5 -> номинал $50 при марже $10)",
+      "order_size_usd": 100.0,
+      "_desc_order_size_usd": "Прямой номинальный сайз одной позиции в USDT (100.0 = $100; при 10x на бирже это $10 маржи, при 20x — $5; плечи бот не трогает)",
       "min_order_notional_usd": 6.0,
       "_desc_min_order_notional_usd": "Минимальный допустимый номинал ордера Binance Futures с запасом в USDT (6.0)",
-      "symbols": [],
-      "_desc_symbols": "Явный список монет слота ([] = использовать результат discovery)"
+      "symbols": "volume_filter",
+      "_desc_symbols": "Источник монет: 'volume_filter' (дневной фильтр >= $20M из кэша CACHE/filtered_symbols_cache.json) | 'top100' (статический список CFG/top100_symbols.json) | явный список ['SUIUSDT', 'ARBUSDT']"
     },
     "cascade_climax_maker_paper": {
       "enabled": false,
@@ -222,14 +218,12 @@
       "_desc_start_balance_usd": "Стартовый баланс слота в USDT (200.0 = $200)",
       "max_open_positions": 3,
       "_desc_max_open_positions": "Максимум одновременно открытых ног позиций по слоту (например, 3)",
-      "margin_per_trade_usd": 10.0,
-      "_desc_margin_per_trade_usd": "Фиксированная изолированная маржа риска на одну ногу в USDT (10.0 = $10)",
-      "leverage": 5,
-      "_desc_leverage": "Кредитное плечо изолированной позиции (5)",
+      "order_size_usd": 100.0,
+      "_desc_order_size_usd": "Прямой номинальный сайз одной позиции в USDT (100.0 = $100; плечи бот не трогает)",
       "min_order_notional_usd": 6.0,
       "_desc_min_order_notional_usd": "Минимальный допустимый номинал ордера Binance Futures с запасом в USDT (6.0)",
-      "symbols": [],
-      "_desc_symbols": "Явный список монет слота ([] = использовать результат discovery)"
+      "symbols": "volume_filter",
+      "_desc_symbols": "Источник монет: 'volume_filter' (кэш >= $20M) | 'top100' (CFG/top100_symbols.json) | явный список ['SUIUSDT', ...]"
     }
   }
 }

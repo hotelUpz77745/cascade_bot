@@ -95,7 +95,7 @@ class CascadeSignal:
 
 @dataclass(frozen=True)
 class OrderPlan:
-    """Validated entry order plan handed to an ExecutionBroker."""
+    """Validated entry order plan sized purely in notional USD (leverage-free)."""
 
     symbol: str
     side: SideType
@@ -103,8 +103,7 @@ class OrderPlan:
     qty: float
     limit_price: Optional[float]
     entry_ref_price: float
-    margin_usd: float
-    leverage: int
+    notional_usd: float
     stop_loss: float
     take_profit: float
     signal_ts_ms: int
@@ -125,8 +124,7 @@ class PendingOrder:
     order_type: OrderType
     qty: float
     limit_price: float
-    margin_usd: float
-    leverage: int
+    notional_usd: float
     stop_loss: float
     take_profit: float
     created_ts_ms: int
@@ -138,16 +136,14 @@ class PendingOrder:
 
 @dataclass
 class OpenPosition:
-    """Active isolated-margin position tracked by paper or live broker."""
+    """Active Hedge-mode position tracked purely by notional size (leverage-free)."""
 
     symbol: str
     side: SideType
     qty: float
     entry_price: float
     entry_ts_ms: int
-    margin_usd: float
-    leverage: int
-    liquidation_price: float
+    notional_usd: float
     stop_loss: Optional[float]
     take_profit: Optional[float]
     breakeven_activated: bool
@@ -170,13 +166,12 @@ class ClosedTrade:
     exit_price: float
     entry_ts_ms: int
     exit_ts_ms: int
-    margin_usd: float
-    leverage: int
+    notional_usd: float
     stop_loss: Optional[float]
     take_profit: Optional[float]
     gross_pnl_usd: float
     fees_usd: float
     net_pnl_usd: float
-    roi_on_margin_ratio: float
+    trade_roi_ratio: float
     exit_reason: str
     entry_order_type: OrderType
