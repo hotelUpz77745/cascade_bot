@@ -1,0 +1,7 @@
+aiohttp>=3.10.0
+aiogram>=3.13.0
+numpy>=1.26.0
+numba>=0.60.0
+python-dotenv>=1.0.1
+pytz>=2024.1
+matplotlib>=3.9.0
