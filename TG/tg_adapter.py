@@ -44,6 +44,7 @@ class TelegramAdapter:
         self._lock: Optional[asyncio.Lock] = None
         self._heartbeat_msg_id: Optional[int] = None
         self._heartbeat_msg_ts: float = 0.0
+        self._last_http_status: Optional[int] = None
 
     @staticmethod
     def _is_silent() -> bool:
@@ -79,10 +80,12 @@ class TelegramAdapter:
 
     async def _post_json(self, url: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if self._post_fn is not None:
+            self._last_http_status = 200
             return await self._post_fn(url, payload)
         try:
             session = await self._get_session()
             async with session.post(url, json=payload) as resp:
+                self._last_http_status = resp.status
                 if resp.status == 200:
                     data = await resp.json()
                     return data if isinstance(data, dict) else {"ok": True}
@@ -90,6 +93,7 @@ class TelegramAdapter:
                 self.logger.warning(f"[TG] HTTP {resp.status}: {err[:200]}")
                 return None
         except Exception as exc:
+            self._last_http_status = None
             self.logger.warning(f"[TG] Request error: {exc}")
             await self.aclose()
             return None
@@ -117,11 +121,11 @@ class TelegramAdapter:
             return int(msg["message_id"])
         return 1
 
-    async def send_alert(self, text: str) -> None:
+    async def send_alert(self, text: str, *, disable_notification: bool = False) -> None:
         if self._is_silent() or not self.token or not self.chat_ids:
             return
         for cid in self.chat_ids:
-            await self.send_message(cid, text)
+            await self.send_message(cid, text, disable_notification=disable_notification)
 
     async def send_or_update_heartbeat(
         self,
@@ -162,6 +166,8 @@ class TelegramAdapter:
             )
             if edited is not None:
                 return True
+            if self._last_http_status == 429:
+                return False
             self._heartbeat_msg_id = None
 
         msg_id = await self.send_message(chat_id, msg_text, disable_notification=True)

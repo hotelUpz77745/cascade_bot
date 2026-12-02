@@ -216,6 +216,13 @@ class TestConfigAndDiscovery(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(monitored, ["XRPUSDT", "SUIUSDT"])
 
     def test_ws_parsers_handle_canonical_binance_payloads(self) -> None:
+        depth_s = FuturesDepthStream(["SUIUSDT"], self.app_cfg["binance"])
+        agg_s = FuturesAggTradeStream(["SUIUSDT"], self.app_cfg["binance"])
+        liq_s = FuturesLiquidationStream(["SUIUSDT"], self.app_cfg["binance"])
+        self.assertIn("/public/stream?streams=suiusdt@depth10@100ms", depth_s.make_url(["SUIUSDT"]))
+        self.assertIn("/market/stream?streams=suiusdt@aggTrade", agg_s.make_url(["SUIUSDT"]))
+        self.assertTrue(liq_s.make_url().endswith("/market/ws/!forceOrder@arr"))
+
         depth = FuturesDepthStream.parse_message(
             {"stream": "suiusdt@depth10@100ms", "data": {"s": "SUIUSDT", "E": 1700000001000, "b": [["2.0", "500"]], "a": [["2.002", "400"]]}}
         )
@@ -228,6 +235,10 @@ class TestConfigAndDiscovery(unittest.IsolatedAsyncioTestCase):
             {"e": "forceOrder", "E": 1700000001300, "o": {"s": "SUIUSDT", "S": "SELL", "ap": "1.98", "z": "5000", "T": 1700000001290}}
         )
         self.assertIsNotNone(liq)
+        liq_comb = FuturesLiquidationStream.parse_message(
+            {"stream": "!forceOrder@arr", "data": {"e": "forceOrder", "E": 1700000001300, "o": {"s": "SUIUSDT", "S": "BUY", "ap": "2.05", "z": "3000", "T": 1700000001295}}}
+        )
+        self.assertIsNotNone(liq_comb)
         spot = SpotOracleStream.parse_message(
             {"stream": "suiusdt@bookTicker", "data": {"s": "SUIUSDT", "b": "2.010", "a": "2.012"}},
             recv_ts_ms=1700000001350,

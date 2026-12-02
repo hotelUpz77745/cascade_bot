@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from ANALYTICS.calibration_radar import CalibrationRadar
 from ANALYTICS.cascade_recorder import CascadeEventRecorder
 from ANALYTICS.live_analytics import LiveAnalyticsManager
 from API.BINANCE.cms_client import BinanceCmsNewsClient
@@ -141,6 +142,10 @@ class BotOrchestrator:
         self.slots: List[StrategySlot] = []
         self._bg_tasks: List[asyncio.Task[Any]] = []
         self._stop_event = asyncio.Event()
+        self._stopped: bool = False
+        self.radar = CalibrationRadar()
+        self.radar_interval_sec: float = float(self.analytics_cfg["radar_interval_sec"])
+        self.radar_notify_tg: bool = bool(self.analytics_cfg["radar_notify_tg"])
 
         self._depth_stream: Optional[FuturesDepthStream] = None
         self._agg_stream: Optional[FuturesAggTradeStream] = None
@@ -151,12 +156,15 @@ class BotOrchestrator:
 
         self._build_slots()
 
-    def dispatch_tg_alert(self, html_text: str) -> None:
+    def request_stop(self) -> None:
+        self._stop_event.set()
+
+    def dispatch_tg_alert(self, html_text: str, *, disable_notification: bool = False) -> None:
         if self.tg_adapter is None:
             return
         try:
             loop = asyncio.get_running_loop()
-            loop.create_task(self.tg_adapter.send_alert(html_text))
+            loop.create_task(self.tg_adapter.send_alert(html_text, disable_notification=disable_notification))
         except RuntimeError:
             pass
 
@@ -176,53 +184,23 @@ class BotOrchestrator:
             detector = CascadeClimaxDetector(passport)
             exit_engine = CascadeExitEngine(passport, qty_zero_epsilon=qty_eps)
             analytics = LiveAnalyticsManager(
-                strategy_id=slot_cfg.slot_id,
-                mode=self.mode,
-                start_balance_usd=slot_cfg.start_balance_usd,
-                storage_dir=self.analytics_dir,
-                snapshot_interval_sec=snap_interval,
-                snapshot_retention_days=snap_retention,
+                slot_cfg.slot_id, self.mode, slot_cfg.start_balance_usd, self.analytics_dir,
+                snapshot_interval_sec=snap_interval, snapshot_retention_days=snap_retention,
             )
-            recorder = CascadeEventRecorder(
-                strategy_id=slot_cfg.slot_id,
-                ledgers_dir=self.analytics_dir / "LEDGERS",
-                forward_horizons_sec=horizons,
-            )
-
+            recorder = CascadeEventRecorder(slot_cfg.slot_id, self.analytics_dir / "LEDGERS", horizons)
             if self.mode == "PROD":
                 if self.rest_client is None:
                     raise RuntimeError("PROD mode requires BinanceFuturesRestClient")
                 broker: ExecutionBroker = ProdExecutionBroker(
-                    slot_cfg=slot_cfg,
-                    passport=passport,
-                    rest_client=self.rest_client,
-                    exit_engine=exit_engine,
-                    runtime_store=self.runtime_store,
-                    analytics=analytics,
-                    on_trade_event=self.dispatch_tg_alert,
+                    slot_cfg, passport, self.rest_client, exit_engine, self.runtime_store,
+                    analytics=analytics, on_trade_event=self.dispatch_tg_alert,
                 )
             else:
                 broker = PaperExecutionBroker(
-                    slot_cfg=slot_cfg,
-                    passport=passport,
-                    exit_engine=exit_engine,
-                    runtime_store=self.runtime_store,
-                    analytics=analytics,
-                    on_trade_event=self.dispatch_tg_alert,
+                    slot_cfg, passport, exit_engine, self.runtime_store,
+                    analytics=analytics, on_trade_event=self.dispatch_tg_alert,
                 )
-
-            self.slots.append(
-                StrategySlot(
-                    slot_cfg=slot_cfg,
-                    passport=passport,
-                    detector=detector,
-                    exit_engine=exit_engine,
-                    broker=broker,
-                    analytics=analytics,
-                    recorder=recorder,
-                    market_states={},
-                )
-            )
+            self.slots.append(StrategySlot(slot_cfg, passport, detector, exit_engine, broker, analytics, recorder, {}))
 
         if not self.slots:
             raise ValueError("No enabled active_strategies configured in CFG/app.json")
@@ -355,6 +333,7 @@ class BotOrchestrator:
         return {"symbol": sym, "closed_positions": closed_positions, "canceled_orders": canceled_orders}
 
     async def handle_depth(self, snap: DepthSnapshot) -> None:
+        self.radar.record_depth()
         for slot in self.slots:
             st = slot.market_states.get(snap.symbol)
             if st is not None:
@@ -362,6 +341,7 @@ class BotOrchestrator:
                 slot.broker.on_depth_update(snap)
 
     async def handle_spot_tick(self, tick: SpotTick) -> None:
+        self.radar.record_spot()
         self._last_spot_rx_mono = time.monotonic()
         if self._spot_stream is not None and self._clock_offset_ms is not None:
             tick = SpotTick(tick.symbol, tick.bid, tick.ask, tick.mid, tick.event_time_ms - self._clock_offset_ms)
@@ -371,12 +351,14 @@ class BotOrchestrator:
                 st.on_spot_tick(tick)
 
     async def handle_liquidation(self, event: LiquidationEvent) -> None:
+        self.radar.record_liquidation(event.symbol, event.notional_usd)
         for slot in self.slots:
             st = slot.market_states.get(event.symbol)
             if st is not None:
                 st.on_liquidation(event)
 
     async def handle_agg_trade(self, trade: AggTrade) -> None:
+        self.radar.record_agg_tick()
         if self._agg_stream is not None:
             self._clock_offset_ms = int(time.time() * 1000) - trade.event_time_ms
         spot_age_ms = (
@@ -389,7 +371,7 @@ class BotOrchestrator:
             and (sym not in self.delisted_blacklist)
             and (sym not in self.delisting_warned_symbols)
         )
-        for slot in self.slots:
+        for idx, slot in enumerate(self.slots):
             st = slot.market_states.get(sym)
             if st is None:
                 continue
@@ -402,9 +384,21 @@ class BotOrchestrator:
             if len(blocked_sides) >= 2:
                 continue
 
-            signal, _reason = slot.detector.evaluate(
+            signal, reason = slot.detector.evaluate(
                 st, trade.event_time_ms, blocked_sides=blocked_sides, spot_stream_age_ms=spot_age_ms
             )
+            if idx == 0:
+                perp = st.get_perp_mid()
+                vwap = st.get_rolling_vwap(trade.event_time_ms)
+                vwap_dev = ((perp - vwap) / vwap) if (perp is not None and vwap is not None and vwap > 0.0) else None
+                self.radar.record_evaluation(
+                    sym,
+                    reason,
+                    basis_ratio=st.get_basis_ratio(),
+                    vwap_dev_ratio=vwap_dev,
+                    burst_usd=st.get_max_burst_usd(),
+                    liq_5s_usd=st.get_max_liq_usd(),
+                )
             if signal is None:
                 continue
 
@@ -446,6 +440,7 @@ class BotOrchestrator:
 
     async def _game_loop(self) -> None:
         last_sync = time.monotonic()
+        last_radar = last_sync
         while not self._stop_event.is_set():
             now_ms = int(time.time() * 1000)
             await self.run_maintenance_step(now_ms)
@@ -461,6 +456,20 @@ class BotOrchestrator:
                     )
                     slot.analytics.flush()
                 last_sync = now_mono
+
+            if (now_mono - last_radar) >= self.radar_interval_sec:
+                snap = self.radar.snapshot(reset=True)
+                line = CalibrationRadar.format_log_line(snap)
+                if snap.silent_streams:
+                    self.logger.warning(line)
+                else:
+                    self.logger.info(line)
+                if self.radar_notify_tg:
+                    self.dispatch_tg_alert(
+                        CalibrationRadar.format_tg_html(snap, title="📡 Calibration Radar"),
+                        disable_notification=True,
+                    )
+                last_radar = now_mono
 
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.game_loop_interval_sec)
@@ -541,6 +550,7 @@ class BotOrchestrator:
 
     async def start(self) -> None:
         self._stop_event.clear()
+        self._stopped = False
         symbols, slot_map, specs = await self._discover_for_slots(force_refresh=False)
         if not symbols:
             raise RuntimeError("Universe discovery returned 0 tradable Futures ∩ Spot symbols")
@@ -561,6 +571,9 @@ class BotOrchestrator:
         await self._stop_event.wait()
 
     async def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
         self._stop_event.set()
         await self.delisting_detector.stop()
         for task in list(self._bg_tasks):

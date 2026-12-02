@@ -133,6 +133,8 @@ class TestTelegramAndOrchestrator(unittest.IsolatedAsyncioTestCase):
             self.assertIn("sides=<code>single</code>", status_txt)
             self.assertIn("Сайз: <code>$100.00</code>", status_txt)
             self.assertIn("Источник: <code>volume_filter</code>", status_txt)
+            self.assertIn("Radar", status_txt)
+            self.assertEqual(orch.radar.snapshot(reset=False).triggered_count, 1)
             self.assertIn("Аналитика CascadeClimax", router.format_primary_analytics_text())
 
             recv = CascadeTelegramReceiver(orch, None, [610822492], root / "logs", 100, 30.0, 10.0)

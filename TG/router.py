@@ -14,6 +14,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
+from ANALYTICS.calibration_radar import CalibrationRadar
 from ANALYTICS.plotter import MATPLOTLIB_AVAILABLE, generate_equity_curve
 from c_log import UnifiedLogger
 from TG.keyboards import get_analytics_inline_keyboard, get_logs_inline_keyboard, get_main_keyboard
@@ -66,7 +67,7 @@ class CascadeTelegramRouter:
         orch = self.orchestrator
         mode = str(getattr(orch, "mode", "PAPER"))
         dry_run = bool(orch.app_cfg["binance"]["dry_run"])
-        mode_badge = "PAPER" if mode == "PAPER" else ("PROD [DRY_RUN]" if dry_run else "PROD [LIVE ISOLATED]")
+        mode_badge = "PAPER" if mode == "PAPER" else ("PROD [DRY_RUN]" if dry_run else "PROD [LIVE HEDGE]")
         run_badge = "⏸️ Paused" if getattr(orch, "is_paused", False) else "▶️ Running"
         sym_cnt = len(getattr(orch, "symbols", []))
 
@@ -107,6 +108,10 @@ class CascadeTelegramRouter:
                         f"TP=<code>{pos.take_profit:.6g}</code> SL=<code>{pos.stop_loss:.6g}</code> "
                         f"uPnL=<b>${upnl:+.2f}</b>"
                     )
+        radar = getattr(orch, "radar", None)
+        if radar is not None:
+            lines.append("")
+            lines.append(CalibrationRadar.format_tg_html(radar.snapshot(reset=False)))
         return "\n".join(lines)
 
     def format_primary_analytics_text(self) -> str:

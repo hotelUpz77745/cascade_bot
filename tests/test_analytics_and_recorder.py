@@ -13,6 +13,7 @@ from pathlib import Path
 
 os.environ["CASCADE_SILENT_MODE"] = "1"
 
+from ANALYTICS.calibration_radar import CalibrationRadar
 from ANALYTICS.cascade_recorder import CascadeEventRecorder
 from ANALYTICS.live_analytics import LiveAnalyticsManager
 from ANALYTICS.plotter import MATPLOTLIB_AVAILABLE, generate_equity_curve
@@ -123,6 +124,35 @@ class TestAnalyticsAndRecorder(unittest.TestCase):
             self.assertAlmostEqual(float(rows[0]["ret_60s_ratio"]), 0.019, places=5)
             self.assertAlmostEqual(float(rows[0]["mfe_ratio"]), 0.025, places=5)
             self.assertAlmostEqual(float(rows[0]["mae_ratio"]), -0.005, places=5)
+
+    def test_calibration_radar_tracks_peaks_reasons_and_silent_streams(self) -> None:
+        fake_now = [100.0]
+        radar = CalibrationRadar(now_fn=lambda: fake_now[0])
+        radar.record_depth()
+        radar.record_spot()
+        # No agg ticks recorded yet -> AGG flagged as silent
+        snap_silent = radar.snapshot(reset=False)
+        self.assertEqual(snap_silent.silent_streams, ["AGG"])
+        self.assertIn("SILENT_STREAMS=AGG", CalibrationRadar.format_log_line(snap_silent))
+
+        radar.record_agg_tick()
+        radar.record_liquidation("SUIUSDT", 8500.0)
+        radar.record_evaluation(
+            "SUIUSDT", "BASIS_TOO_SMALL", basis_ratio=-0.0042, vwap_dev_ratio=-0.0095, burst_usd=18500.0, liq_5s_usd=8500.0
+        )
+        radar.record_evaluation("ARBUSDT", "ARMED_LONG", basis_ratio=-0.0091, vwap_dev_ratio=-0.015, burst_usd=31000.0)
+        fake_now[0] = 1900.0
+        snap = radar.snapshot(reset=True)
+        self.assertEqual(snap.silent_streams, [])
+        self.assertEqual(snap.armed_count, 1)
+        self.assertEqual(snap.max_basis_symbol, "ARBUSDT")
+        self.assertAlmostEqual(snap.max_basis_signed_ratio, -0.0091, places=5)
+        self.assertEqual(snap.max_liq_symbol, "SUIUSDT")
+        self.assertEqual(snap.reason_counts["BASIS_TOO_SMALL"], 1)
+        self.assertIn("ARBUSDT", CalibrationRadar.format_log_line(snap))
+        self.assertIn("Radar", CalibrationRadar.format_tg_html(snap))
+        # Reset cleared counters cleanly
+        self.assertEqual(radar.snapshot(reset=False).eval_count, 0)
 
 
 if __name__ == "__main__":

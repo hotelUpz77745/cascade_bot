@@ -31,7 +31,7 @@ class FuturesDepthStream:
         if not self.symbols:
             raise ValueError("FuturesDepthStream requires a non-empty symbol list")
 
-        self.ws_base: str = str(binance_cfg["futures_ws_url"]).rstrip("/")
+        self.ws_base: str = str(binance_cfg["futures_ws_public_url"]).rstrip("/")
         self.chunk_size: int = max(1, int(binance_cfg["ws_chunk_size"]))
         self.ping_sec: float = float(binance_cfg["ws_ping_sec"])
         self.reconnect_min_sec: float = float(binance_cfg["ws_reconnect_min_sec"])

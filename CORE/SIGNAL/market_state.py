@@ -204,6 +204,12 @@ class SymbolMarketState:
         self._evict_windows(now_ms)
         return self._long_liq_usd if side.upper() == "LONG" else self._short_liq_usd
 
+    def get_max_burst_usd(self) -> float:
+        return max(self._burst_sell_usd, self._burst_buy_usd)
+
+    def get_max_liq_usd(self) -> float:
+        return max(self._long_liq_usd, self._short_liq_usd)
+
     def get_oracle_age_ms(self, now_ms: int, spot_stream_age_ms: Optional[int] = None) -> Optional[int]:
         """
         Checks freshness of Futures depth (Binance server clock) and Spot Oracle.

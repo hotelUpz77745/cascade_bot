@@ -121,7 +121,7 @@
 - [x] **TD-02 (Delisting Guard):** Портирован двуконтурный `CascadeDelistingDetector` из `HRON_3` / `MarioBot` (`API/BINANCE/cms_client.py` + `CORE/SERVICES/delisting_detector.py`).
 - [ ] **TD-03 (Funding Rate Guard):** Добавить кеширование `markPrice` / `fundingRate` (`!markPrice@arr@1s`) для фильтрации экстремального фандинга перед входом в контртренд.
 - [ ] **TD-04 (2-Process IPC Upgrade):** При масштабировании выше 150+ символов или переходе в HFT-прод вынести WS-стримы в отдельный процесс-хаб (по схеме `ProdSpread/CORE/ipc_socket.py`).
-- [ ] **TD-05 (Calibration Radar):** Опциональный 30-минутный отчёт в лог/TG по максимальному базису и счётчикам причин отказа (`BASIS_TOO_SMALL`, `LIQ_TOO_SMALL`, `SPOT_UNSTABLE_RUG_GUARD`) для быстрой калибровки на бумаге.
+- [x] **TD-05 (Calibration Radar):** Реализован O(1) `ANALYTICS/calibration_radar.py` (30-минутная сводка пиковых базиса/VWAP/burst/liq, счётчик причин отказа и автоматический детектор тихих WS-стримов; виден в логе и в TG кнопке Status).
 - [ ] **TD-06 (PROD Catastrophe Stop + Reconciliation):** Перед переходом в боевой `PROD` (`dry_run = false`) добавить гибридный физический `STOP_MARKET` (`workingType=MARK_PRICE`, `positionSide=LONG|SHORT`, шире софтового SL на ~0.5%) как страховку от падения VPS/сети + сверку открытых позиций с `GET /fapi/v2/positionRisk` при старте.
 - [ ] **TD-07 (Market Circuit Breaker & Daily Loss Cap):** Перед `PROD` добавить глобальную паузу входов при флэш-краше BTC (например, `|btc_move_3m| > 2.5%`) и дневной стоп-лимит убытка `max_daily_loss_usd` на слот.
 - [ ] **TD-08 (Dynamic TP Anchor / TP Decay v2):** После сбора 50–100 событий в `CascadeRecorder` оценить целесообразность подтягивания TP к живому `Spot` и/или временной деградации TP после 60–90 сек.

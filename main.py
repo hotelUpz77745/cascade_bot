@@ -49,7 +49,7 @@ async def run_bot() -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, lambda: asyncio.create_task(orchestrator.stop()))
+            loop.add_signal_handler(sig, orchestrator.request_stop)
         except NotImplementedError:
             # Windows ProactorEventLoop falls back to KeyboardInterrupt
             pass

@@ -29,7 +29,7 @@ class FuturesAggTradeStream:
         if not self.symbols:
             raise ValueError("FuturesAggTradeStream requires a non-empty symbol list")
 
-        self.ws_base: str = str(binance_cfg["futures_ws_url"]).rstrip("/")
+        self.ws_base: str = str(binance_cfg["futures_ws_market_url"]).rstrip("/")
         self.chunk_size: int = max(1, int(binance_cfg["ws_chunk_size"]))
         self.ping_sec: float = float(binance_cfg["ws_ping_sec"])
         self.reconnect_min_sec: float = float(binance_cfg["ws_reconnect_min_sec"])
@@ -127,7 +127,7 @@ class FuturesLiquidationStream:
 
     def __init__(self, symbols: Iterable[str], binance_cfg: Dict[str, Any]):
         self.tracked_symbols: Set[str] = {s.upper().strip() for s in symbols if isinstance(s, str) and s.strip()}
-        self.ws_base: str = str(binance_cfg["futures_ws_url"]).rstrip("/")
+        self.ws_base: str = str(binance_cfg["futures_ws_market_url"]).rstrip("/")
         self.ping_sec: float = float(binance_cfg["ws_ping_sec"])
         self.reconnect_min_sec: float = float(binance_cfg["ws_reconnect_min_sec"])
         self.reconnect_max_sec: float = float(binance_cfg["ws_reconnect_max_sec"])
@@ -144,7 +144,8 @@ class FuturesLiquidationStream:
     def parse_message(payload: Dict[str, Any]) -> Optional[LiquidationEvent]:
         if not isinstance(payload, dict):
             return None
-        order = payload.get("o")
+        inner = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        order = inner.get("o")
         if not isinstance(order, dict):
             return None
         sym = order.get("s")
@@ -156,7 +157,7 @@ class FuturesLiquidationStream:
             qty = float(order.get("z") or order.get("l") or order.get("q") or 0.0)
             if price <= 0.0 or qty <= 0.0:
                 return None
-            ts_raw = order.get("T") if order.get("T") is not None else payload.get("E")
+            ts_raw = order.get("T") if order.get("T") is not None else inner.get("E")
             event_ms = int(ts_raw) if ts_raw is not None else int(time.time() * 1000)
         except (TypeError, ValueError):
             return None

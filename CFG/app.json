@@ -50,8 +50,10 @@
     "_desc_futures_rest_url": "Базовый REST URL Binance USD-M Futures",
     "spot_rest_url": "https://api.binance.com",
     "_desc_spot_rest_url": "Базовый REST URL Binance Spot (Оракул)",
-    "futures_ws_url": "wss://fstream.binance.com",
-    "_desc_futures_ws_url": "Базовый WebSocket URL Binance USD-M Futures",
+    "futures_ws_public_url": "wss://fstream.binance.com/public",
+    "_desc_futures_ws_public_url": "Маршрут Public WebSocket Binance USD-M Futures (высокочастотный стакан depth10@100ms; миграция Binance 2026)",
+    "futures_ws_market_url": "wss://fstream.binance.com/market",
+    "_desc_futures_ws_market_url": "Маршрут Market WebSocket Binance USD-M Futures (потоки aggTrade и !forceOrder@arr; миграция Binance 2026)",
     "spot_ws_url": "wss://stream.binance.com:9443",
     "_desc_spot_ws_url": "Базовый WebSocket URL Binance Spot (Оракул)",
     "position_mode": "HEDGE",
@@ -189,7 +191,11 @@
       60,
       180
     ],
-    "_desc_cascade_forward_horizons_sec": "Горизонты форвард-замера цены после каждого каскада в секундах ([5, 15, 60, 180])"
+    "_desc_cascade_forward_horizons_sec": "Горизонты форвард-замера цены после каждого каскада в секундах ([5, 15, 60, 180])",
+    "radar_interval_sec": 1800.0,
+    "_desc_radar_interval_sec": "Период сброса сводки CalibrationRadar (пиковый базис, VWAP-отрыв, объёмы, ликвидации и топ причин отказа) в лог в секундах (1800.0 = 30 минут)",
+    "radar_notify_tg": false,
+    "_desc_radar_notify_tg": "Дублировать 30-минутную сводку CalibrationRadar тихим сообщением в Telegram (true | false; в кнопке Status радар отображается всегда)"
   },
   "active_strategies": {
     "_desc_ab_slots": "A/B слоты: 'cascade_climax_ioc_paper' (LIMIT_IOC) включён по умолчанию как наиболее правдоподобный для бумаги; 'cascade_climax_maker_paper' (POST_ONLY_LIMIT) в резерве. Оперируем строго чистым номинальным сайзом order_size_usd без плеч в расчётах.",
